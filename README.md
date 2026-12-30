@@ -1,6 +1,6 @@
 # Tape Cleaner (`clean_tape.py`)
 
-Audio restoration and loudness normalization CLI tailored for digitized rave mixtapes (`.mp3`).
+Audio restoration, cassette EQ/azimuth mastering, and loudness normalization CLI tailored for digitized rave mixtapes (`.mp3`).
 
 ## Quick Start
 
@@ -25,15 +25,10 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
   ```
   *(Choices: `light`, `medium` [default], `heavy`)*
 
-- **Audition a fast 25-second preview** on a 90-minute mix before running the full pass:
+- **Audition a fast 25-second preview** on a long mix before running the full pass:
   ```bash
-  ./clean_tape.py --preview 15:00 --strength heavy my_rave_tape.mp3
+  ./clean_tape.py --preview 15:00 my_rave_tape.mp3
   # -> produces my_rave_tape-preview-clean.mp3
-  ```
-
-- **Repair distorted/clipped peaks** (if the tape was recorded too hot into a line-in):
-  ```bash
-  ./clean_tape.py --declip my_rave_tape.mp3
   ```
 
 - **Change target loudness** (default `-14.0` LUFS, pure linear gain + `-1.0 dBFS` peak limiter so quiet breakdowns never pump):
@@ -41,9 +36,12 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
   ./clean_tape.py --target-lufs -12.5 my_rave_tape.mp3
   ```
 
-- **Disable adaptive harmonic restoration** (enabled by default when denoising or oxide wear dulls upper harmonics):
+- **Opt-out switches for automatic mastering stages** (all enabled automatically when needed):
   ```bash
-  ./clean_tape.py --no-harmonics my_rave_tape.mp3
+  ./clean_tape.py --no-eq my_rave_tape.mp3          # skip target-window tonal EQ & low-end recovery
+  ./clean_tape.py --no-stereo-fix my_rave_tape.mp3  # skip azimuth alignment, L/R balance & <90 Hz mono sub
+  ./clean_tape.py --no-harmonics my_rave_tape.mp3   # skip gated 6-16.5 kHz harmonic restoration
+  ./clean_tape.py --no-declip my_rave_tape.mp3      # skip automatic clipped-peak repair
   ```
 
 - **Manually point to a pure-static spot** (e.g. Side A/B tape flip at `45:12`):
@@ -53,12 +51,13 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
 
 ## What It Does Under the Hood
 
-1. **Subsonic & DC Cleanup**: 28 Hz Butterworth high-pass removes DC offset and turntable/capstan rumble while leaving 30+ Hz 808/909 sub-bass intact.
-2. **Auto 50/60 Hz Ground-Loop De-Hum**: Detects UK/EU (50 Hz) or US (60 Hz) mains hum and applies narrow surgical notches only when hum is actually present.
-3. **Synth-Safe Crackle & Pop Repair**: 8th-order autoregressive de-clicking (`adeclick` with `arorder=8`) models multi-harmonic rave synths and drum transients so only genuine static pops, vinyl ticks, and oxide dropouts are repaired.
-4. **Full-Tape Dual-Band Hiss Profiling**: Scans the entire mix using both full-band (`0.25s`) and upper-treble `4.5–15 kHz` (`0.10s`) minimum statistics to measure the true stationary tape-hiss floor (even on nonstop DJ mixes with zero silent gaps) and extracts a contoured 15-band noise profile (`afftdn`) that removes static without cutting or muffling high-pitched rave synths and hi-hats.
-5. **Adaptive Noise-Gated Harmonic Restoration**: Automatically scales a parallel harmonic exciter (`6–16.5 kHz` overtones synthesized from gated `2.5–7.8 kHz` fundamentals) in proportion to how deeply `afftdn` had to denoise and how dull the tape transfer is—staying completely silent during quiet gaps and automatically bypassing itself on clean or already treble-bright (Dolby B) rips.
-6. **Linear Loudness Normalization**: Measures post-clean EBU R128 integrated loudness (`LUFS`) and applies constant linear gain + lookahead peak limiting (`-14.0 LUFS` default), preserving ID3 tags and embedded flyer artwork.
+1. **Cassette Head Azimuth Phase Alignment**: Cross-correlates Left and Right channels (`1.5–8 kHz`) across slices of the mix to detect and correct sub-millisecond inter-channel tape-head skew (`±1–16` samples) only when consistent across the tape.
+2. **Double-Precision Subsonic Cleanup & Auto-Declipping**: `22 Hz` (`f64`) Butterworth high-pass removes DC offset and warp rumble with `0.00 dB` sub-bass loss at `30+ Hz`; `adeclip` automatically engages whenever clipped source peaks (`>= -0.15 dBFS`) are detected.
+3. **Auto 50/60 Hz Ground-Loop De-Hum & Synth-Safe De-Click**: Detects UK/EU (`50 Hz`) or US (`60 Hz`) mains hum for surgical narrow notching, and uses an 8th-order autoregressive predictor (`adeclick` `arorder=8`) so multi-harmonic synths and drum attacks are never mistaken for clicks.
+4. **Full-Tape Dual-Band Hiss Profiling**: Scans the entire mix in both full-band (`0.25s`) and upper-treble `4.5–15 kHz` (`0.10s`) minimum statistics to measure the true stationary tape-hiss floor and clean broadband static (`afftdn`) without cutting high-pitched synths.
+5. **Per-Channel L/R Skew Repair & Adaptive Target-Window EQ**: Centers Left/Right midrange level and bass/treble head-wear tilt, then applies `f64` deadband EQ to extreme cassette outliers—restoring rolled-off `40–115 Hz` sub-bass, cutting `150–350 Hz` head-bump mud, taming `2–6 kHz` PA glare, or lifting dark ferric highs *before* harmonic excitation.
+6. **Adaptive Noise-Gated Harmonic Restoration & `<90 Hz` Mono Sub-Bass**: Regenerates `6–16.5 kHz` upper harmonics from gated `2.5–7.8 kHz` fundamentals (silent during gaps, bypassed on clean/bright tapes) and uses an elliptical Mid/Side filter to focus `<90 Hz` sub-bass to tight centered mono with zero crossover ripple.
+7. **Linear Loudness Normalization**: Measures post-clean/post-EQ EBU R128 loudness (`LUFS`) and applies constant linear gain + lookahead peak limiting (`-14.0 LUFS` default), preserving ID3 tags and embedded flyer artwork.
 
 ## Requirements
 
