@@ -216,6 +216,13 @@ class PolishPlan:
     summary: str
 
 
+@dataclass(frozen=True)
+class RollingEQPlan:
+    enabled: bool
+    timeline: Tuple[Tuple[float, float, float, float, float], ...]  # (t_sec, bass_db, mud_db, pres_db, air_db)
+    summary: str
+
+
 @dataclass
 class LoudnessStats:
     integrated_lufs: float
@@ -1335,6 +1342,194 @@ def compute_polish_plan(
     )
 
 
+def compute_rolling_eq_plan(
+    info: AudioInfo,
+    enable_eq: bool,
+    enable_rolling_eq: bool,
+    block_sec: float = 5.0,
+    smooth_blocks: int = 13,  # 13 * 5s = 65s centered window (tracks vinyl pressings, ignores 8-bar sweeps)
+) -> RollingEQPlan:
+    """
+    Fast 22050 Hz mono 5-band scan (~350x real-time) producing a smooth, slow-moving
+    per-song EQ automation curve layered on top of the global deadband TonePlan.
+    Ignores quiet breakdowns/intros (mid < median - 10 dB) so drops never skew EQ.
+    """
+    if not enable_eq or not enable_rolling_eq:
+        return RollingEQPlan(False, (), "disabled (--no-rolling-eq)")
+    if info.duration < 180.0:
+        return RollingEQPlan(False, (), "skipped (clip < 3 min)")
+    if info.sample_rate < 24000:
+        return RollingEQPlan(False, (), "skipped (sample rate < 24 kHz)")
+
+    n_blk = 22050 * int(round(block_sec))
+    with tempfile.TemporaryDirectory(prefix="tapeclean_req_") as td:
+        files = {k: Path(td) / f"{k}.txt" for k in ("bass", "mud", "mid", "pres", "air")}
+        esc = {
+            k: str(v).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+            for k, v in files.items()
+        }
+        fc = (
+            "[0:a]pan=mono|c0=0.5*c0+0.5*c1,aresample=22050,asplit=5[b0][b1][b2][b3][b4];"
+            f"[b0]highpass=f=55:p=2,lowpass=f=115:p=2,asetnsamples=n={n_blk}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{esc['bass']}'[o0];"
+            f"[b1]highpass=f=115:p=2,lowpass=f=260:p=2,asetnsamples=n={n_blk}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{esc['mud']}'[o1];"
+            f"[b2]highpass=f=520:p=2,lowpass=f=1600:p=2,asetnsamples=n={n_blk}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{esc['mid']}'[o2];"
+            f"[b3]highpass=f=1600:p=2,lowpass=f=4500:p=2,asetnsamples=n={n_blk}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{esc['pres']}'[o3];"
+            f"[b4]highpass=f=4500:p=2,lowpass=f=9000:p=2,asetnsamples=n={n_blk}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{esc['air']}'[o4]"
+        )
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(info.path), "-vn", "-filter_complex", fc,
+            "-map", "[o0]", "-map", "[o1]", "-map", "[o2]", "-map", "[o3]", "-map", "[o4]",
+            "-f", "null", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            return RollingEQPlan(False, (), "skipped (scan error)")
+
+        raw: Dict[str, List[float]] = {}
+        for k, fp in files.items():
+            vals: List[float] = []
+            if fp.exists():
+                for ln in fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if "RMS_level=" in ln:
+                        v = ln.split("=", 1)[1]
+                        vals.append(-90.0 if "-inf" in v else float(v))
+            raw[k] = vals
+
+    n = min(len(v) for v in raw.values())
+    if n < 12:
+        return RollingEQPlan(False, (), "skipped (too few blocks)")
+
+    active_mids = sorted(m for m in raw["mid"][:n] if m > -55.0)
+    if len(active_mids) < 10:
+        return RollingEQPlan(False, (), "skipped (near-silent)")
+
+    mid_med = percentile(active_mids, 0.50)
+    active_mask = [m >= max(-55.0, mid_med - 10.0) for m in raw["mid"][:n]]
+    if sum(active_mask) < 10:
+        return RollingEQPlan(False, (), "skipped (too few active blocks)")
+
+    band_keys = ("bass", "mud", "pres", "air")
+    tape_med: Dict[str, float] = {}
+    raw_rel: Dict[str, List[Optional[float]]] = {}
+    for k in band_keys:
+        rel_list: List[Optional[float]] = []
+        active_vals: List[float] = []
+        for i in range(n):
+            if active_mask[i]:
+                d = raw[k][i] - raw["mid"][i]
+                rel_list.append(d)
+                active_vals.append(d)
+            else:
+                rel_list.append(None)
+        active_vals.sort()
+        tape_med[k] = percentile(active_vals, 0.50)
+        raw_rel[k] = rel_list
+
+    half = smooth_blocks // 2
+
+    def deadband_gain(dev: float) -> float:
+        # Leave normal +/-1.8 dB song-to-song variation untouched; gently ride outliers up to +/-2.5 dB
+        dead = 1.8
+        if abs(dev) <= dead:
+            return 0.0
+        excess = abs(dev) - dead
+        corr = min(2.5, 0.38 * excess)
+        return -corr if dev > 0 else corr
+
+    timeline: List[Tuple[float, float, float, float, float]] = []
+    max_abs = {k: 0.0 for k in band_keys}
+    for i in range(n):
+        t_sec = i * block_sec
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        gains: List[float] = []
+        for k in band_keys:
+            win = [v for v in raw_rel[k][lo:hi] if v is not None]
+            if not win:
+                gains.append(0.0)
+                continue
+            avg_rel = sum(win) / len(win)
+            g = deadband_gain(avg_rel - tape_med[k])
+            if abs(g) > max_abs[k]:
+                max_abs[k] = abs(g)
+            gains.append(round(g, 2))
+        timeline.append((t_sec, gains[0], gains[1], gains[2], gains[3]))
+
+    if max(max_abs.values()) < 0.25:
+        return RollingEQPlan(False, (), "bypassed (consistent song-to-song tonal balance)")
+
+    parts = [f"{k} ±{max_abs[k]:.1f}dB" for k in band_keys if max_abs[k] >= 0.25]
+    return RollingEQPlan(
+        enabled=True,
+        timeline=tuple(timeline),
+        summary=f"active (65s glide: {', '.join(parts)})",
+    )
+
+
+def write_rolling_eq_cmd_file(
+    rolling_plan: RollingEQPlan,
+    cmd_path: Path,
+    clip_start: Optional[float] = None,
+    clip_dur: Optional[float] = None,
+) -> bool:
+    """
+    Write FFmpeg asendcmd file automating named dynamic EQ filters:
+      lowshelf@dyn_bass, equalizer@dyn_mud, equalizer@dyn_pres, highshelf@dyn_air.
+    """
+    if not rolling_plan.enabled or not rolling_plan.timeline:
+        return False
+
+    targets = (
+        ("lowshelf@dyn_bass", 1),
+        ("equalizer@dyn_mud", 2),
+        ("equalizer@dyn_pres", 3),
+        ("highshelf@dyn_air", 4),
+    )
+
+    # Slice and shift timestamps when --preview is active
+    offset = clip_start if clip_start is not None else 0.0
+    t_end = (offset + clip_dur) if (clip_start is not None and clip_dur is not None) else None
+
+    rows: List[Tuple[float, Tuple[float, float, float, float]]] = []
+    init_vals = (0.0, 0.0, 0.0, 0.0)
+    for item in rolling_plan.timeline:
+        t_abs = item[0]
+        vals = (item[1], item[2], item[3], item[4])
+        if t_abs <= offset:
+            init_vals = vals
+        elif t_end is None or t_abs <= t_end:
+            rows.append((t_abs - offset, vals))
+
+    lines: List[str] = []
+    # Always initialize at t=0.0
+    for (filt_name, _), g_val in zip(targets, init_vals):
+        lines.append(f"0.000 {filt_name} g {g_val:.2f};")
+
+    prev = list(init_vals)
+    for t_rel, vals in rows:
+        for idx, (filt_name, _) in enumerate(targets):
+            g_new = vals[idx]
+            if abs(g_new - prev[idx]) >= 0.20:
+                lines.append(f"{t_rel:.3f} {filt_name} g {g_new:.2f};")
+                prev[idx] = g_new
+
+    if not lines:
+        return False
+    cmd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
 def build_cleaning_filtergraph(
     info: AudioInfo,
     profile: NoiseProfile,
@@ -1343,6 +1538,7 @@ def build_cleaning_filtergraph(
     tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
     polish_plan: Optional[PolishPlan] = None,
+    rolling_eq_cmd_path: Optional[Path] = None,
     declip: bool = False,
     include_declick: bool = True,
     gain_db: Optional[float] = None,
@@ -1412,6 +1608,17 @@ def build_cleaning_filtergraph(
             pre_filters.append(
                 f"{b.kind}=f={b.freq_hz:.1f}:t=q:w={b.width_q:.2f}:g={b.gain_db:.2f}:r=f64"
             )
+
+    # 8b. Rolling per-song dynamic EQ automation (65s smoothed glide, bounded +/-2.5 dB)
+    if rolling_eq_cmd_path is not None:
+        cmd_esc = str(rolling_eq_cmd_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+        pre_filters.extend([
+            f"asendcmd=f='{cmd_esc}'",
+            "lowshelf@dyn_bass=f=115:t=q:w=0.65:g=0:r=f64",
+            "equalizer@dyn_mud=f=165:t=q:w=0.90:g=0:r=f64",
+            "equalizer@dyn_pres=f=2900:t=q:w=1.00:g=0:r=f64",
+            "highshelf@dyn_air=f=4800:t=q:w=0.65:g=0:r=f64",
+        ])
 
     post_filters: List[str] = []
 
@@ -1499,6 +1706,7 @@ def measure_cleaned_loudness(
     tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
     polish_plan: Optional[PolishPlan] = None,
+    rolling_eq_cmd_path: Optional[Path] = None,
     clip_start: Optional[float] = None,
     clip_dur: Optional[float] = None,
 ) -> LoudnessStats:
@@ -1514,6 +1722,7 @@ def measure_cleaned_loudness(
         tone_plan=tone_plan,
         harmonic_plan=harmonic_plan,
         polish_plan=polish_plan,
+        rolling_eq_cmd_path=rolling_eq_cmd_path,
         declip=False,
         include_declick=False,
         gain_db=None,
@@ -1950,6 +2159,7 @@ def process_file(
     normalize: bool,
     target_lufs: float,
     enable_eq: bool,
+    enable_rolling_eq: bool,
     enable_stereo_fix: bool,
     restore_harmonics: bool,
     enable_polish: bool,
@@ -2012,6 +2222,7 @@ def process_file(
     declip_plan = compute_declip_plan(ts_profile, profile.full_scan_max_peak_db, declip_mode)
     stereo_plan = compute_stereo_plan(info, ts_profile, enable_stereo_fix)
     tone_plan = compute_tone_plan(info, ts_profile, enable_eq)
+    rolling_plan = compute_rolling_eq_plan(info, enable_eq, enable_rolling_eq)
     harmonic_plan = compute_harmonic_plan(
         info=info,
         profile=profile,
@@ -2037,6 +2248,7 @@ def process_file(
         ),
         f"  Stereo   : {stereo_plan.summary}",
         f"  Tone EQ  : {tone_plan.summary}",
+        f"  RollingEQ: {rolling_plan.summary}",
         f"  Harmonics: {harmonic_plan.reason}",
         f"  Polish   : {polish_plan.summary}",
     ]
@@ -2061,11 +2273,50 @@ def process_file(
             f"{format_timestamp(clip_start + clip_dur)} ({clip_dur:.1f}s)"
         )
 
-    # Step 2: Post-clean EBU R128 loudness scan for linear volume normalization
-    gain_db: Optional[float] = None
-    ceiling_dbfs = -1.1
-    if normalize:
-        loudness = measure_cleaned_loudness(
+    with tempfile.TemporaryDirectory(prefix="tapeclean_eqcmd_") as eq_tmp_dir:
+        rolling_cmd_path: Optional[Path] = None
+        if rolling_plan.enabled:
+            cand_cmd = Path(eq_tmp_dir) / "rolling_eq.cmd"
+            if write_rolling_eq_cmd_file(rolling_plan, cand_cmd, clip_start=clip_start, clip_dur=clip_dur):
+                rolling_cmd_path = cand_cmd
+
+        # Step 2: Post-clean EBU R128 loudness scan for linear volume normalization
+        gain_db: Optional[float] = None
+        ceiling_dbfs = -1.1
+        if normalize:
+            loudness = measure_cleaned_loudness(
+                info=info,
+                profile=profile,
+                preset=preset,
+                stereo_plan=stereo_plan,
+                tone_plan=tone_plan,
+                harmonic_plan=harmonic_plan,
+                polish_plan=polish_plan,
+                rolling_eq_cmd_path=rolling_cmd_path,
+                clip_start=clip_start,
+                clip_dur=clip_dur,
+            )
+            if loudness.integrated_lufs > -60.0 and math.isfinite(loudness.integrated_lufs):
+                raw_gain = target_lufs - loudness.integrated_lufs
+                gain_db = max(-20.0, min(20.0, raw_gain))
+                detail_lines.append(
+                    f"  Volume   : {loudness.integrated_lufs:.1f} LUFS -> {target_lufs:.1f} LUFS "
+                    f"(linear gain {gain_db:+.1f} dB, peak limiter -1.0 dBFS)"
+                )
+            else:
+                gain_db = 0.0
+                detail_lines.append("  Volume   : audio is near-silent; skipping loudness boost")
+        else:
+            detail_lines.append("  Volume   : normalization disabled (--no-normalize)")
+
+        if batch_coord is None:
+            for ln in detail_lines:
+                print(ln)
+        else:
+            batch_coord.emit_lines(log_lines + detail_lines)
+
+        # Step 3: Full restoration + normalization + MP3 encode (atomic temp file replace)
+        af_graph = build_cleaning_filtergraph(
             info=info,
             profile=profile,
             preset=preset,
@@ -2073,101 +2324,71 @@ def process_file(
             tone_plan=tone_plan,
             harmonic_plan=harmonic_plan,
             polish_plan=polish_plan,
-            clip_start=clip_start,
-            clip_dur=clip_dur,
+            rolling_eq_cmd_path=rolling_cmd_path,
+            declip=declip_plan.enabled,
+            include_declick=True,
+            gain_db=gain_db,
+            ceiling_dbfs=ceiling_dbfs,
         )
-        if loudness.integrated_lufs > -60.0 and math.isfinite(loudness.integrated_lufs):
-            raw_gain = target_lufs - loudness.integrated_lufs
-            gain_db = max(-20.0, min(20.0, raw_gain))
-            detail_lines.append(
-                f"  Volume   : {loudness.integrated_lufs:.1f} LUFS -> {target_lufs:.1f} LUFS "
-                f"(linear gain {gain_db:+.1f} dB, peak limiter -1.0 dBFS)"
+        enc_args, enc_desc = choose_encoding_args(info, bitrate_opt)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{output_path.stem}.",
+            suffix=".tmp.mp3",
+            dir=str(output_path.parent),
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
+        try:
+            cmd: List[str] = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
+            if clip_start is not None:
+                cmd += ["-ss", f"{clip_start:.3f}"]
+            if clip_dur is not None:
+                cmd += ["-t", f"{clip_dur:.3f}"]
+            cmd += [
+                "-i", str(input_path),
+                "-map", "0:a:0",
+            ]
+            if info.has_cover_art and clip_start is None:
+                cmd += ["-map", "0:v?", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            else:
+                cmd += ["-vn"]
+
+            out_sr = info.sample_rate if info.sample_rate in (32000, 44100, 48000) else 44100
+            cmd += [
+                "-af", af_graph,
+                "-ar", str(out_sr),
+                *enc_args,
+                "-map_metadata", "0",
+                "-id3v2_version", "3",
+                str(tmp_path),
+            ]
+
+            prog_cb = (
+                (lambda pct: batch_coord.update_worker(job_idx, input_path.stem, pct))
+                if batch_coord is not None
+                else None
             )
-        else:
-            gain_db = 0.0
-            detail_lines.append("  Volume   : audio is near-silent; skipping loudness boost")
-    else:
-        detail_lines.append("  Volume   : normalization disabled (--no-normalize)")
-
-    if batch_coord is None:
-        for ln in detail_lines:
-            print(ln)
-    else:
-        batch_coord.emit_lines(log_lines + detail_lines)
-
-    # Step 3: Full restoration + normalization + MP3 encode (atomic temp file replace)
-    af_graph = build_cleaning_filtergraph(
-        info=info,
-        profile=profile,
-        preset=preset,
-        stereo_plan=stereo_plan,
-        tone_plan=tone_plan,
-        harmonic_plan=harmonic_plan,
-        polish_plan=polish_plan,
-        declip=declip_plan.enabled,
-        include_declick=True,
-        gain_db=gain_db,
-        ceiling_dbfs=ceiling_dbfs,
-    )
-    enc_args, enc_desc = choose_encoding_args(info, bitrate_opt)
-
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{output_path.stem}.",
-        suffix=".tmp.mp3",
-        dir=str(output_path.parent),
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-
-    try:
-        cmd: List[str] = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error"]
-        if clip_start is not None:
-            cmd += ["-ss", f"{clip_start:.3f}"]
-        if clip_dur is not None:
-            cmd += ["-t", f"{clip_dur:.3f}"]
-        cmd += [
-            "-i", str(input_path),
-            "-map", "0:a:0",
-        ]
-        if info.has_cover_art and clip_start is None:
-            cmd += ["-map", "0:v?", "-c:v", "copy", "-disposition:v", "attached_pic"]
-        else:
-            cmd += ["-vn"]
-
-        out_sr = info.sample_rate if info.sample_rate in (32000, 44100, 48000) else 44100
-        cmd += [
-            "-af", af_graph,
-            "-ar", str(out_sr),
-            *enc_args,
-            "-map_metadata", "0",
-            "-id3v2_version", "3",
-            str(tmp_path),
-        ]
-
-        prog_cb = (
-            (lambda pct: batch_coord.update_worker(job_idx, input_path.stem, pct))
-            if batch_coord is not None
-            else None
-        )
-        run_ffmpeg_with_progress(cmd, total_dur=render_dur, label="Restoring", progress_cb=prog_cb)
-        os.replace(tmp_path, output_path)
-        size_mb = output_path.stat().st_size / (1024 * 1024)
-        saved_msg = (
-            f"  Saved    : {idx_prefix}{output_path} "
-            f"({size_mb:.1f} MB, {enc_desc}{' [in-place]' if yolo else ''})"
-        )
-        if batch_coord is None:
-            print(saved_msg)
-        else:
-            if batch_coord.use_color:
-                badge = _colorize("✦", (57, 255, 20), bold=True)
-                fresh = _colorize(" FRESH & CLEAN!", (57, 255, 20), bold=True)
-                saved_msg = f"  {badge} {saved_msg.strip()}{fresh}"
-            batch_coord.finish_worker(job_idx, [saved_msg])
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+            run_ffmpeg_with_progress(cmd, total_dur=render_dur, label="Restoring", progress_cb=prog_cb)
+            os.replace(tmp_path, output_path)
+            size_mb = output_path.stat().st_size / (1024 * 1024)
+            saved_msg = (
+                f"  Saved    : {idx_prefix}{output_path} "
+                f"({size_mb:.1f} MB, {enc_desc}{' [in-place]' if yolo else ''})"
+            )
+            if batch_coord is None:
+                print(saved_msg)
+            else:
+                if batch_coord.use_color:
+                    badge = _colorize("✦", (57, 255, 20), bold=True)
+                    fresh = _colorize(" FRESH & CLEAN!", (57, 255, 20), bold=True)
+                    saved_msg = f"  {badge} {saved_msg.strip()}{fresh}"
+                batch_coord.finish_worker(job_idx, [saved_msg])
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2220,7 +2441,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-eq",
         action="store_true",
-        help="Disable automatic target-window tonal EQ and low-end restoration.",
+        help="Disable automatic target-window tonal EQ, rolling per-song EQ, and low-end restoration.",
+    )
+    parser.add_argument(
+        "--no-rolling-eq",
+        action="store_true",
+        help="Disable slow rolling per-song EQ automation (keeps static global target-window EQ).",
     )
     parser.add_argument(
         "--no-stereo-fix",
@@ -2390,6 +2616,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     normalize=not args.no_normalize,
                     target_lufs=args.target_lufs,
                     enable_eq=not args.no_eq,
+                    enable_rolling_eq=not args.no_rolling_eq,
                     enable_stereo_fix=not args.no_stereo_fix,
                     restore_harmonics=not args.no_harmonics,
                     enable_polish=not args.no_polish,
@@ -2426,6 +2653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     normalize=not args.no_normalize,
                     target_lufs=args.target_lufs,
                     enable_eq=not args.no_eq,
+                    enable_rolling_eq=not args.no_rolling_eq,
                     enable_stereo_fix=not args.no_stereo_fix,
                     restore_harmonics=not args.no_harmonics,
                     enable_polish=not args.no_polish,
