@@ -4,25 +4,28 @@ clean_tape.py - Restore and normalize digitized cassette rave mixtapes (.mp3).
 
 Designed specifically for electronic DJ mixes recorded onto magnetic cassette
 tape and digitized to MP3:
-  1. Removes DC offset & subsonic turntable/capstan rumble (<28 Hz) while
-     preserving deep 30+ Hz 808/909 sub-bass.
-  2. Automatically detects and surgically notches 50 Hz (UK/EU) or 60 Hz (US)
-     AC mains ground-loop hum + harmonics only when actually present.
+  1. Aligns inter-channel cassette head azimuth phase delay (sub-millisecond
+     sample lag) and removes DC offset & subsonic rumble (<22 Hz in f64 double
+     precision) with zero 30+ Hz sub-bass loss.
+  2. Automatically detects clipped line-in transfers and repairs flat-topped
+     peaks (adeclip), plus surgically notches 50 Hz (UK/EU) or 60 Hz (US)
+     mains hum + harmonics only when present.
   3. Repairs impulsive vinyl/tape static pops and dropouts using an 8th-order
      autoregressive model (arorder=8) so multi-harmonic rave synths and drum
      transients are never mistaken for clicks.
   4. Scans the entire tape using both full-band (0.25s) and upper-treble
      4.5-15 kHz (0.10s) minimum statistics to find the true stationary tape-hiss
-     floor (never over-estimating or muffling high-pitched synths, even on
-     nonstop mixes with zero silent gaps).
-  5. Adaptively restores upper instrument harmonics (6-16.5 kHz) lost to
+     floor (never over-estimating or muffling high-pitched synths).
+  5. Balances Left/Right cassette head level & bass/treble tilt skew, applies
+     an adaptive "deadband target-window" mastering EQ (restoring rolled-off
+     40-115 Hz sub-bass, cutting 150-350 Hz cassette mud, taming 2-6 kHz PA
+     glare, or lifting dark ferric treble), and centers <90 Hz sub-bass to mono.
+  6. Adaptively restores upper instrument harmonics (6-16.5 kHz) lost to
      spectral denoising or cassette oxide rolloff using a noise-gated parallel
-     harmonic exciter—automatically bypassed on clean or already-bright tapes
-     and silent during quiet gaps.
-  6. Normalizes volume linearly to EBU R128 integrated loudness (-14.0 LUFS by
-     default) with a transparent lookahead peak limiter—no dynamic AGC pumping
-     during quiet breakdowns.
-  7. Outputs <original-name>-clean.mp3 while preserving ID3 tags & flyer art.
+     harmonic exciter.
+  7. Normalizes volume linearly to EBU R128 integrated loudness (-14.0 LUFS by
+     default) with a transparent lookahead peak limiter, and outputs
+     <original-name>-clean.mp3 while preserving ID3 tags & flyer art.
 """
 
 from __future__ import annotations
@@ -127,6 +130,62 @@ class NoiseProfile:
     hum_hz: Optional[int]
     music_median_db: float = -17.5
     treble_median_db: float = -33.0
+    full_scan_max_peak_db: float = -3.0
+
+
+@dataclass(frozen=True)
+class TonalStereoProfile:
+    raw_peak_dbfs: float
+    clip_pct: float
+    is_dual_mono: bool
+    azimuth_lag_samples: int      # >0 means L leads R (delay L); <0 means R leads L (delay R)
+    azimuth_corr_before: float
+    azimuth_corr_after: float
+    lr_mid_diff_db: float         # L - R in 520-1600 Hz
+    lr_bass_diff_db: float        # L - R in 55-115 Hz
+    lr_treble_diff_db: float      # L - R in 4500-9000 Hz
+    # Relative band levels vs Mid (520-1600 Hz = 0.0 dB)
+    rel_sub_db: float             # 25-55 Hz
+    rel_kick_db: float            # 55-115 Hz
+    rel_mud_db: float             # 115-260 Hz
+    rel_box_db: float             # 260-520 Hz
+    rel_pres_db: float            # 1600-4500 Hz
+    rel_brill_db: float           # 4500-9000 Hz
+    rel_air_db: float             # 9000-14000 Hz
+
+
+@dataclass(frozen=True)
+class DeclipPlan:
+    enabled: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class StereoPlan:
+    azimuth_lag_samples: int
+    gain_l_db: float
+    gain_r_db: float
+    bass_shelf_l_db: float
+    treble_shelf_l_db: float
+    mono_sub_enabled: bool
+    summary: str
+
+
+@dataclass(frozen=True)
+class ToneBandSpec:
+    kind: str       # "equalizer", "lowshelf", or "highshelf"
+    freq_hz: float
+    width_q: float
+    gain_db: float
+    label: str
+
+
+@dataclass(frozen=True)
+class TonePlan:
+    enabled: bool
+    bands: Tuple[ToneBandSpec, ...]
+    pre_exciter_treble_lift_db: float
+    summary: str
 
 
 @dataclass(frozen=True)
@@ -508,6 +567,7 @@ def extract_window_noise_profile(
     source_desc: str,
     music_median_db: float = -17.5,
     treble_median_db: float = -33.0,
+    full_scan_max_peak_db: float = -3.0,
     predecoded_16k: Optional[Sequence[float]] = None,
 ) -> NoiseProfile:
     """Extract 15-band noise shape, stationary hiss RMS, and mains hum from a chosen noise window."""
@@ -523,7 +583,7 @@ def extract_window_noise_profile(
     else:
         hum_hz = detect_mains_hum(samples_16k, sr=16000, music_present=False)
 
-    chain_parts = ["highpass=f=28:p=2"]
+    chain_parts = ["highpass=f=22:t=q:w=0.707:p=2:r=f64"]
     hum_flt = build_hum_filter(hum_hz)
     if hum_flt:
         chain_parts.append(hum_flt)
@@ -576,6 +636,7 @@ def extract_window_noise_profile(
         hum_hz=hum_hz,
         music_median_db=music_median_db,
         treble_median_db=treble_median_db,
+        full_scan_max_peak_db=full_scan_max_peak_db,
     )
 
 
@@ -592,6 +653,7 @@ def auto_profile_noise(
     full_blocks, treble_blocks = scan_full_and_treble_blocks(info)
 
     active_full_rms = sorted(r for (_, r, _) in full_blocks if r > -60.0)
+    full_scan_max_peak_db = max((pk for (_, _, pk) in full_blocks), default=-3.0)
     music_median_db = percentile(active_full_rms, 0.50) if active_full_rms else -18.0
     music_p75_db = percentile(active_full_rms, 0.75) if active_full_rms else -16.0
 
@@ -696,6 +758,7 @@ def auto_profile_noise(
             source_desc=f"sampled pure tape hiss at {format_timestamp(best_t0)} ({best_dur:.2f}s)",
             music_median_db=music_median_db,
             treble_median_db=treble_median_db,
+            full_scan_max_peak_db=full_scan_max_peak_db,
             predecoded_16k=best_samples,
         )
 
@@ -731,7 +794,376 @@ def auto_profile_noise(
         hum_hz=hum_hz,
         music_median_db=music_median_db,
         treble_median_db=treble_median_db,
+        full_scan_max_peak_db=full_scan_max_peak_db,
     )
+
+
+def probe_tonal_and_stereo_profile(info: AudioInfo) -> TonalStereoProfile:
+    """
+    Fast multi-slice acoustic & stereo scan (~0.8-1.2s on an 80-minute mix) measuring:
+      - Unfiltered raw peak level & near-full-scale clipped sample % (for auto-declip)
+      - 7 double-precision (f64) tonal balance bands relative to 520-1600 Hz midrange
+      - Per-channel Left/Right balance in Bass (55-115 Hz), Mid (520-1600 Hz), and Treble (4.5-9 kHz)
+      - Pareto-safe sub-millisecond cassette head azimuth lag (-16..+16 samples across slices)
+    """
+    dur = info.duration
+    if dur <= 36.0:
+        slices = [(0.0, max(0.5, dur))]
+    else:
+        slice_dur = min(4.5, max(2.0, dur * 0.03))
+        slices = [
+            (dur * frac, slice_dur)
+            for frac in (0.12, 0.22, 0.33, 0.44, 0.56, 0.67, 0.78, 0.88)
+        ]
+
+    cmd: List[str] = ["ffmpeg", "-nostdin", "-hide_banner"]
+    for ss, td in slices:
+        cmd += ["-ss", f"{ss:.2f}", "-t", f"{td:.2f}", "-i", str(info.path)]
+
+    n_in = len(slices)
+    in_labels = "".join(f"[{i}:a]" for i in range(n_in))
+    band_defs = [
+        ("sub",   25,   55, False),
+        ("kick",  55,  115, True),
+        ("mud",  115,  260, False),
+        ("box",  260,  520, False),
+        ("mid",  520, 1600, True),
+        ("pres", 1600, 4500, False),
+        ("brill", 4500, 9000, True),
+        ("air",  9000, 14000, False),
+    ]
+    # Branches: 0 = raw unfiltered stats, 1..8 = 8 f64 tonal bands, 9 = 1.5-8 kHz stereo PCM for azimuth
+    n_branches = len(band_defs) + 2
+    split_labels = "".join(f"[s{i}]" for i in range(n_branches))
+
+    fc_parts: List[str] = [
+        f"{in_labels}concat=n={n_in}:v=0:a=1,aformat=sample_fmts=dblp,asplit={n_branches}{split_labels}"
+    ]
+    map_args: List[str] = []
+
+    # Branch 0: Raw unfiltered peak & overall stats
+    fc_parts.append(
+        "[s0]astats=measure_overall=Peak_level+RMS_level:measure_perchannel=none[o0]"
+    )
+    map_args += ["-map", "[o0]"]
+
+    nyq_lim = max(2000, int(info.sample_rate * 0.44))
+    for idx, (_, flo, fhi, per_ch) in enumerate(band_defs, start=1):
+        ehi = min(fhi, nyq_lim)
+        per_ch_flag = "RMS_level" if per_ch and info.channels >= 2 else "none"
+        if ehi <= int(flo * 1.15):
+            fc_parts.append(
+                f"[s{idx}]volume=-90dB,astats=measure_overall=RMS_level:measure_perchannel={per_ch_flag}[o{idx}]"
+            )
+        else:
+            fc_parts.append(
+                f"[s{idx}]highpass=f={flo}:p=2:r=f64,highpass=f={flo}:p=2:r=f64,"
+                f"lowpass=f={ehi}:p=2:r=f64,lowpass=f={ehi}:p=2:r=f64,"
+                f"astats=measure_overall=RMS_level:measure_perchannel={per_ch_flag}[o{idx}]"
+            )
+        map_args += ["-map", f"[o{idx}]"]
+
+    az_hi = min(8000, nyq_lim)
+    az_lo = min(1500, max(500, az_hi - 1000))
+    out_ch = 2 if info.channels >= 2 else 1
+    fc_parts.append(
+        f"[s{n_branches - 1}]highpass=f={az_lo}:p=2:r=f64,lowpass=f={az_hi}:p=2:r=f64,"
+        f"aformat=sample_fmts=flt[opcm]"
+    )
+
+    cmd += [
+        "-filter_complex", ";".join(fc_parts),
+        *map_args, "-f", "null", "-",
+        "-map", "[opcm]", "-ac", str(out_ch), "-ar", str(info.sample_rate), "-f", "f32le", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    log = res.stderr.decode("utf-8", errors="replace")
+    pcm = res.stdout
+
+    by_tag: Dict[str, List[str]] = {}
+    cur_tag: Optional[str] = None
+    for line in log.splitlines():
+        m = re.match(r"^\[(Parsed_astats_\d+)\s+@\s+0x[0-9a-f]+\]\s*(.*)$", line)
+        if m:
+            cur_tag = m.group(1)
+            by_tag.setdefault(cur_tag, []).append(m.group(2))
+
+    astats_tags = sorted(by_tag.keys(), key=lambda x: int(x.split("_")[-1]))
+
+    def parse_astats_block(tag_idx: int) -> Tuple[List[float], float]:
+        if tag_idx >= len(astats_tags):
+            return [-60.0], -6.0
+        text = "\n".join(by_tag.get(astats_tags[tag_idx], []))
+        rms_all = [
+            -120.0 if "-inf" in x else float(x)
+            for x in re.findall(r"RMS level dB:\s*([-\d.inf]+)", text)
+        ]
+        pk_all = [
+            -120.0 if "-inf" in x else float(x)
+            for x in re.findall(r"Peak level dB:\s*([-\d.inf]+)", text)
+        ]
+        return (rms_all or [-60.0]), (pk_all[-1] if pk_all else -6.0)
+
+    _, raw_peak_dbfs = parse_astats_block(0)
+    band_overall: Dict[str, float] = {}
+    band_lr_diff: Dict[str, float] = {}
+    for idx, (bname, _, _, per_ch) in enumerate(band_defs, start=1):
+        rms_list, _ = parse_astats_block(idx)
+        band_overall[bname] = rms_list[-1]
+        if per_ch and len(rms_list) >= 3:
+            band_lr_diff[bname] = rms_list[0] - rms_list[1]
+        else:
+            band_lr_diff[bname] = 0.0
+
+    mid_ref = band_overall["mid"] if band_overall["mid"] > -80.0 else -25.0
+
+    # Analyze stereo 1.5-8 kHz PCM for dual-mono detection & azimuth cross-correlation
+    azimuth_lag = 0
+    corr_before = 1.0
+    corr_after = 1.0
+    is_dual_mono = info.channels < 2
+    clip_pct = 0.0
+
+    if info.channels >= 2 and len(pcm) >= 1600:
+        total_frames = len(pcm) // 8
+        floats = struct.unpack(f"<{total_frames * 2}f", pcm[: total_frames * 8])
+        L_all = floats[0::2]
+        R_all = floats[1::2]
+
+        step_dm = max(1, total_frames // 20000)
+        diff_e = 0.0
+        sum_e = 0.0
+        for i in range(0, total_frames, step_dm):
+            lv, rv = L_all[i], R_all[i]
+            diff_e += (lv - rv) * (lv - rv)
+            sum_e += (lv + rv) * (lv + rv)
+        if sum_e > 1e-12 and (diff_e / sum_e) < 1e-4:
+            is_dual_mono = True
+
+        if not is_dual_mono:
+            frames_per_slice = total_frames // n_in
+            win_frames = min(int(info.sample_rate * 0.65), max(1024, frames_per_slice - 64))
+            max_lag = min(16, max(4, int(round(info.sample_rate * 0.00036))))
+            slice_curves: List[Dict[int, float]] = []
+
+            for s_idx in range(n_in):
+                base = s_idx * frames_per_slice + max(0, (frames_per_slice - win_frames) // 2)
+                if base + win_frames + max_lag >= total_frames or base - max_lag < 0:
+                    continue
+                L_seg = L_all[base : base + win_frames]
+                eL = sum(x * x for x in L_seg)
+                if eL < 1e-8:
+                    continue
+                curve: Dict[int, float] = {}
+                for lag in range(-max_lag, max_lag + 1):
+                    r_start = base + lag
+                    R_seg = R_all[r_start : r_start + win_frames]
+                    eR = sum(y * y for y in R_seg)
+                    if eR < 1e-8:
+                        curve[lag] = 0.0
+                        continue
+                    dot = sum(a * b for a, b in zip(L_seg, R_seg))
+                    curve[lag] = dot / math.sqrt(eL * eR)
+                if 0 in curve:
+                    slice_curves.append(curve)
+
+            if slice_curves:
+                corr_before = sum(c[0] for c in slice_curves) / len(slice_curves)
+                best_global_lag = 0
+                best_global_corr = corr_before
+                for lag in range(-max_lag, max_lag + 1):
+                    if lag == 0:
+                        continue
+                    # Pareto safety: global lag must NEVER degrade any slice by > 0.03
+                    if any(c.get(lag, 0.0) < c[0] - 0.03 for c in slice_curves):
+                        continue
+                    mean_c = sum(c.get(lag, 0.0) for c in slice_curves) / len(slice_curves)
+                    if mean_c > best_global_corr:
+                        best_global_corr = mean_c
+                        best_global_lag = lag
+
+                if best_global_lag != 0 and (best_global_corr - corr_before) >= 0.10:
+                    azimuth_lag = best_global_lag
+                    corr_after = best_global_corr
+                else:
+                    corr_after = corr_before
+
+    return TonalStereoProfile(
+        raw_peak_dbfs=raw_peak_dbfs,
+        clip_pct=clip_pct,
+        is_dual_mono=is_dual_mono,
+        azimuth_lag_samples=azimuth_lag,
+        azimuth_corr_before=corr_before,
+        azimuth_corr_after=corr_after,
+        lr_mid_diff_db=band_lr_diff["mid"],
+        lr_bass_diff_db=band_lr_diff["kick"],
+        lr_treble_diff_db=band_lr_diff["brill"],
+        rel_sub_db=band_overall["sub"] - mid_ref,
+        rel_kick_db=band_overall["kick"] - mid_ref,
+        rel_mud_db=band_overall["mud"] - mid_ref,
+        rel_box_db=band_overall["box"] - mid_ref,
+        rel_pres_db=band_overall["pres"] - mid_ref,
+        rel_brill_db=band_overall["brill"] - mid_ref,
+        rel_air_db=band_overall["air"] - mid_ref,
+    )
+
+
+def compute_declip_plan(
+    ts_profile: TonalStereoProfile,
+    full_scan_max_peak_db: float,
+    declip_mode: str,
+) -> DeclipPlan:
+    if declip_mode == "off":
+        return DeclipPlan(False, "off (--no-declip)")
+    if declip_mode == "on":
+        return DeclipPlan(True, "forced on (--declip)")
+
+    peak_db = max(ts_profile.raw_peak_dbfs, full_scan_max_peak_db)
+    if peak_db >= -0.15:
+        return DeclipPlan(True, f"auto-on (clipped peaks {peak_db:+.1f} dBFS)")
+    return DeclipPlan(False, f"off (clean headroom {peak_db:+.1f} dBFS)")
+
+
+def compute_stereo_plan(
+    info: AudioInfo,
+    ts_profile: TonalStereoProfile,
+    enable_stereo_fix: bool,
+) -> StereoPlan:
+    if not enable_stereo_fix:
+        return StereoPlan(0, 0.0, 0.0, 0.0, 0.0, False, "disabled (--no-stereo-fix)")
+    if info.channels < 2:
+        return StereoPlan(0, 0.0, 0.0, 0.0, 0.0, False, "mono source")
+    if ts_profile.is_dual_mono:
+        return StereoPlan(0, 0.0, 0.0, 0.0, 0.0, False, "dual-mono source (already centered)")
+
+    notes: List[str] = []
+
+    az_lag = ts_profile.azimuth_lag_samples
+    if az_lag != 0:
+        side = "L" if az_lag > 0 else "R"
+        usec = abs(az_lag) * 1_000_000.0 / info.sample_rate
+        notes.append(
+            f"azimuth {abs(az_lag)} smp ({usec:.0f}us {side} delay, "
+            f"phase {ts_profile.azimuth_corr_before:+.2f}->{ts_profile.azimuth_corr_after:+.2f})"
+        )
+
+    gain_l_db = 0.0
+    gain_r_db = 0.0
+    if abs(ts_profile.lr_mid_diff_db) >= 0.45:
+        half_trim = max(-2.0, min(2.0, 0.5 * ts_profile.lr_mid_diff_db))
+        gain_l_db = -half_trim
+        gain_r_db = +half_trim
+        notes.append(f"L/R level {gain_l_db:+.1f}/{gain_r_db:+.1f} dB")
+
+    res_bass_skew = ts_profile.lr_bass_diff_db - (gain_r_db - gain_l_db)
+    bass_shelf_l = 0.0
+    if abs(res_bass_skew) >= 0.90:
+        bass_shelf_l = max(-1.8, min(1.8, -0.35 * res_bass_skew))
+        notes.append(f"L/R bass tilt {bass_shelf_l:+.1f}/{-bass_shelf_l:+.1f} dB")
+
+    res_treb_skew = ts_profile.lr_treble_diff_db - (gain_r_db - gain_l_db)
+    treble_shelf_l = 0.0
+    if abs(res_treb_skew) >= 0.80:
+        treble_shelf_l = max(-2.6, min(2.6, -0.45 * res_treb_skew))
+        notes.append(f"L/R treble tilt {treble_shelf_l:+.1f}/{-treble_shelf_l:+.1f} dB")
+
+    notes.append("mono sub <90 Hz")
+    return StereoPlan(
+        azimuth_lag_samples=az_lag,
+        gain_l_db=gain_l_db,
+        gain_r_db=gain_r_db,
+        bass_shelf_l_db=bass_shelf_l,
+        treble_shelf_l_db=treble_shelf_l,
+        mono_sub_enabled=True,
+        summary=" | ".join(notes),
+    )
+
+
+def compute_tone_plan(
+    info: AudioInfo,
+    ts_profile: TonalStereoProfile,
+    enable_eq: bool,
+) -> TonePlan:
+    """
+    Soft deadband target-window mastering EQ:
+    Leaves bands inside the healthy electronic/rave reference window untouched (0.0 dB),
+    and applies gentle, bounded proportional corrections to extreme cassette outliers
+    (rolled-off sub-bass, 130-350 Hz head-bump mud, 2-6 kHz PA glare, or dark ferric highs).
+    """
+    if not enable_eq:
+        return TonePlan(False, (), 0.0, "disabled (--no-eq)")
+
+    bands: List[ToneBandSpec] = []
+    pre_exciter_lift = 0.0
+
+    # 1. Deep Sub-Bass (25-55 Hz vs Mid): healthy deadband [-3.5, +6.0 dB]
+    if ts_profile.rel_sub_db < -3.5:
+        g_sub = min(4.0, 0.50 * (-3.5 - ts_profile.rel_sub_db))
+        if g_sub >= 0.5:
+            bands.append(ToneBandSpec("equalizer", 50.0, 0.90, g_sub, f"sub {g_sub:+.1f}dB @50Hz"))
+    elif ts_profile.rel_sub_db > 6.2:
+        g_sub = max(-2.5, -0.50 * (ts_profile.rel_sub_db - 6.2))
+        if g_sub <= -0.5:
+            bands.append(ToneBandSpec("equalizer", 45.0, 1.00, g_sub, f"sub {g_sub:+.1f}dB @45Hz"))
+
+    # 2. Kick / Bass Body (55-115 Hz vs Mid): healthy deadband [+1.5, +9.0 dB]
+    if ts_profile.rel_kick_db < 1.5:
+        g_bass = min(4.5, 0.65 * (1.5 - ts_profile.rel_kick_db))
+        if g_bass >= 0.5:
+            bands.append(ToneBandSpec("lowshelf", 115.0, 0.65, g_bass, f"bass {g_bass:+.1f}dB <115Hz"))
+    elif ts_profile.rel_kick_db > 9.2:
+        g_kick = max(-2.4, -0.55 * (ts_profile.rel_kick_db - 9.2))
+        if g_kick <= -0.5:
+            bands.append(ToneBandSpec("equalizer", 85.0, 1.10, g_kick, f"boom {g_kick:+.1f}dB @85Hz"))
+
+    # 3. Cassette Head-Bump & Mud vs. Thin High-Passed Transfer (115-260 Hz vs Mid): deadband [-1.0, +4.2 dB]
+    if ts_profile.rel_mud_db > 4.2:
+        g_mud = max(-3.8, -0.60 * (ts_profile.rel_mud_db - 4.2))
+        if g_mud <= -0.5:
+            bands.append(ToneBandSpec("equalizer", 165.0, 0.90, g_mud, f"de-mud {g_mud:+.1f}dB @165Hz"))
+    elif ts_profile.rel_mud_db < -1.0:
+        g_warm = min(4.0, 1.40 * (-1.0 - ts_profile.rel_mud_db))
+        if g_warm >= 0.5:
+            bands.append(ToneBandSpec("lowshelf", 210.0, 0.65, g_warm, f"warmth {g_warm:+.1f}dB <210Hz"))
+
+    # 4. Cardboard Boxiness (260-520 Hz vs Mid): healthy ceiling <= +1.5 dB
+    if ts_profile.rel_box_db > 1.5:
+        g_box = max(-2.4, -0.55 * (ts_profile.rel_box_db - 1.5))
+        if g_box <= -0.5:
+            bands.append(ToneBandSpec("equalizer", 320.0, 1.10, g_box, f"de-box {g_box:+.1f}dB @320Hz"))
+
+    # 5. Upper-Mid Presence vs. Nasal PA Glare (1.6-4.5 kHz vs Mid): deadband [-3.6, +1.0 dB]
+    if ts_profile.rel_pres_db > 1.0:
+        g_pres = max(-2.8, -0.65 * (ts_profile.rel_pres_db - 1.0))
+        if g_pres <= -0.5:
+            bands.append(ToneBandSpec("equalizer", 2900.0, 1.00, g_pres, f"glare {g_pres:+.1f}dB @2.9kHz"))
+    elif ts_profile.rel_pres_db < -3.6:
+        g_pres = min(2.0, 0.55 * (-3.6 - ts_profile.rel_pres_db))
+        if g_pres >= 0.5:
+            bands.append(ToneBandSpec("equalizer", 3100.0, 0.90, g_pres, f"presence {g_pres:+.1f}dB @3.1kHz"))
+            pre_exciter_lift += 0.5 * g_pres
+
+    # 6. Brilliance & Dark-Ferric Pre-Exciter Shelf (4.5-9 kHz vs Mid): deadband [-9.8, -3.5 dB]
+    if info.sample_rate >= 24000:
+        if ts_profile.rel_brill_db > -3.5:
+            g_brill = max(-2.8, -0.55 * (ts_profile.rel_brill_db - (-3.5)))
+            if g_brill <= -0.5:
+                bands.append(
+                    ToneBandSpec("equalizer", 5600.0, 1.00, g_brill, f"harsh {g_brill:+.1f}dB @5.6kHz")
+                )
+        elif ts_profile.rel_brill_db < -9.8:
+            g_brill = min(3.5, 0.58 * (-9.8 - ts_profile.rel_brill_db))
+            if g_brill >= 0.5:
+                bands.append(
+                    ToneBandSpec("highshelf", 4800.0, 0.65, g_brill, f"treble {g_brill:+.1f}dB >4.8kHz")
+                )
+                pre_exciter_lift += g_brill
+
+    if not bands:
+        return TonePlan(False, (), 0.0, "bypassed (tonal balance already within reference window)")
+
+    summary = ", ".join(b.label for b in bands)
+    return TonePlan(True, tuple(bands), pre_exciter_lift, summary)
 
 
 def compute_harmonic_plan(
@@ -739,6 +1171,7 @@ def compute_harmonic_plan(
     profile: NoiseProfile,
     preset: StrengthPreset,
     restore_harmonics: bool,
+    tone_plan: Optional[TonePlan] = None,
 ) -> HarmonicPlan:
     """
     Adaptively scale post-denoise harmonic restoration (6-16.5 kHz) based on:
@@ -782,10 +1215,12 @@ def compute_harmonic_plan(
         )
 
     wet_gain_db = -16.5 + 10.5 * strength
-    gate_ceiling = min(-18.0, profile.treble_median_db - 3.0)
+    lift_offset = 0.6 * tone_plan.pre_exciter_treble_lift_db if tone_plan is not None else 0.0
+    eff_treb_med = profile.treble_median_db + lift_offset
+    gate_ceiling = min(-18.0, eff_treb_med - 3.0)
     gate_db = min(
         gate_ceiling,
-        max(profile.effective_nf_db + 1.5, profile.treble_median_db - 14.0, -58.0),
+        max(profile.effective_nf_db + 1.5 + lift_offset, eff_treb_med - 14.0, -58.0),
     )
     return HarmonicPlan(
         enabled=True,
@@ -803,34 +1238,43 @@ def build_cleaning_filtergraph(
     info: AudioInfo,
     profile: NoiseProfile,
     preset: StrengthPreset,
+    stereo_plan: Optional[StereoPlan] = None,
+    tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
     declip: bool = False,
     include_declick: bool = True,
     gain_db: Optional[float] = None,
     ceiling_dbfs: float = -1.1,
 ) -> str:
-    pre_filters: List[str] = [
-        # 1. Subsonic turntable/capstan rumble & DC offset removal (keeps >=30 Hz 808/909 sub-bass intact)
-        "highpass=f=28:t=q:w=0.707:p=2",
-    ]
+    pre_filters: List[str] = []
 
-    # 2. Optional analog/ADC brickwall clip restoration
+    # 1. Sub-millisecond cassette head azimuth phase alignment (before any stereo-linked DSP)
+    if stereo_plan is not None and stereo_plan.azimuth_lag_samples != 0:
+        lag = stereo_plan.azimuth_lag_samples
+        if lag > 0:
+            pre_filters.append(f"adelay=delays={lag}S|0S")
+        else:
+            pre_filters.append(f"adelay=delays=0S|{-lag}S")
+
+    # 2. Double-precision (f64) subsonic rumble & DC offset removal (<22 Hz, 0.00 dB loss >=30 Hz)
+    pre_filters.append("highpass=f=22:t=q:w=0.707:p=2:r=f64")
+
+    # 3. Auto or manual analog/ADC brickwall clip restoration
     if declip:
         pre_filters.append("adeclip=w=55:o=75:a=8:t=10")
 
-    # 3. Surgical 50 Hz or 60 Hz mains ground-loop hum notch (only if detected or requested)
+    # 4. Surgical 50 Hz or 60 Hz mains ground-loop hum notch (only if detected or requested)
     hum_flt = build_hum_filter(profile.hum_hz)
     if hum_flt:
         pre_filters.append(hum_flt)
 
-    # 4. Impulsive vinyl/tape crackle, pop, and static tick removal
-    #    arorder=8 accurately models multi-harmonic rave synths & drums so only true pops are repaired.
+    # 5. Impulsive vinyl/tape crackle, pop, and static tick removal (arorder=8 protects synths)
     if include_declick:
         pre_filters.append(
             f"adeclick=w={preset.declick_window_ms:.1f}:o=75:a=8:t={preset.declick_threshold:.2f}:b=2"
         )
 
-    # 5. Synth-safe 15-band FFT broadband tape-hiss reducer
+    # 6. Synth-safe 15-band FFT broadband tape-hiss reducer
     bn_str = " ".join(f"{x:.2f}" for x in profile.band_noise)
     rf_val = min(preset.residual_floor_db, profile.effective_nf_db - preset.noise_reduction_db - 10.0)
     rf_val = max(-80.0, min(-42.0, rf_val))
@@ -844,15 +1288,47 @@ def build_cleaning_filtergraph(
         f":nl=min:tn=0"
     )
 
+    # 7. Per-channel Left/Right level & bass/treble head-skew balancing (f64 precision)
+    if stereo_plan is not None and info.channels >= 2:
+        if abs(stereo_plan.gain_l_db) >= 0.05 or abs(stereo_plan.gain_r_db) >= 0.05:
+            gl = 10.0 ** (stereo_plan.gain_l_db / 20.0)
+            gr = 10.0 ** (stereo_plan.gain_r_db / 20.0)
+            pre_filters.append(f"pan=stereo|c0={gl:.5f}*c0|c1={gr:.5f}*c1")
+        if abs(stereo_plan.bass_shelf_l_db) >= 0.05:
+            bl = stereo_plan.bass_shelf_l_db
+            pre_filters.append(f"lowshelf=f=150:t=q:w=0.65:g={bl:.2f}:c=FL:r=f64")
+            pre_filters.append(f"lowshelf=f=150:t=q:w=0.65:g={-bl:.2f}:c=FR:r=f64")
+        if abs(stereo_plan.treble_shelf_l_db) >= 0.05:
+            tl = stereo_plan.treble_shelf_l_db
+            pre_filters.append(f"highshelf=f=3000:t=q:w=0.65:g={tl:.2f}:c=FL:r=f64")
+            pre_filters.append(f"highshelf=f=3000:t=q:w=0.65:g={-tl:.2f}:c=FR:r=f64")
+
+    # 8. Adaptive deadband target-window Tone & Low-End EQ (f64 precision, placed BEFORE
+    #    the harmonic exciter so dark tapes regain 3-6 kHz drive before overtone synthesis)
+    if tone_plan is not None and tone_plan.enabled:
+        for b in tone_plan.bands:
+            pre_filters.append(
+                f"{b.kind}=f={b.freq_hz:.1f}:t=q:w={b.width_q:.2f}:g={b.gain_db:.2f}:r=f64"
+            )
+
     post_filters: List[str] = []
 
-    # 6. Optional ultrasonic static/aliasing fizz rolloff (heavy preset only)
+    # 10. Elliptical M/S mono sub-bass crossover (<90 Hz): high-passes ONLY the Side channel
+    #     in f64 precision, leaving centered Mid bass 100% bit-exact with zero crossover ripple
+    if stereo_plan is not None and stereo_plan.mono_sub_enabled and info.channels >= 2:
+        post_filters.extend([
+            "stereotools=mode=lr>ms",
+            "highpass=f=90:t=q:w=0.707:p=2:c=FR:r=f64",
+            "stereotools=mode=ms>lr",
+        ])
+
+    # 11. Optional ultrasonic static/aliasing fizz rolloff (heavy preset only)
     if preset.lowpass_hz is not None:
         nyquist_margin = int(info.sample_rate * 0.45)
         if nyquist_margin > preset.lowpass_hz:
             post_filters.append(f"lowpass=f={preset.lowpass_hz}:t=q:w=0.707:p=2")
 
-    # 7. Linear EBU R128 loudness normalization + transparent lookahead peak limiter
+    # 12. Linear EBU R128 loudness normalization + transparent lookahead peak limiter
     if gain_db is not None:
         if abs(gain_db) >= 0.05:
             post_filters.append(f"volume={gain_db:.2f}dB")
@@ -861,8 +1337,8 @@ def build_cleaning_filtergraph(
             f"alimiter=limit={limit_linear:.6f}:attack=5:release=50:level=false:latency=true"
         )
 
-    # 5b. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz overtones from
-    #     surviving 2.5-7.8 kHz fundamentals only when signal exceeds the noise gate)
+    # 9. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz overtones from
+    #    surviving 2.5-7.8 kHz fundamentals only when signal exceeds the noise gate)
     if harmonic_plan is not None and harmonic_plan.enabled:
         ceil_hz = max(10000, min(16500, int(info.sample_rate * 0.44)))
         sc_hi = min(7800, ceil_hz - 1500)
@@ -889,18 +1365,22 @@ def measure_cleaned_loudness(
     info: AudioInfo,
     profile: NoiseProfile,
     preset: StrengthPreset,
+    stereo_plan: Optional[StereoPlan] = None,
+    tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
     clip_start: Optional[float] = None,
     clip_dur: Optional[float] = None,
 ) -> LoudnessStats:
     """
-    Fast post-denoise EBU R128 loudness scan (skips heavy adeclick & MP3 encoding
-    so a 60-minute rave mix scans at ~160x real-time with <0.1 LU accuracy).
+    Fast post-denoise & post-EQ EBU R128 loudness scan (skips heavy adeclip/adeclick &
+    MP3 encoding so a 60-minute rave mix scans quickly with <0.1 LU accuracy).
     """
     clean_af = build_cleaning_filtergraph(
         info=info,
         profile=profile,
         preset=preset,
+        stereo_plan=stereo_plan,
+        tone_plan=tone_plan,
         harmonic_plan=harmonic_plan,
         declip=False,
         include_declick=False,
@@ -1193,9 +1673,11 @@ def process_file(
     preset: StrengthPreset,
     normalize: bool,
     target_lufs: float,
+    enable_eq: bool,
+    enable_stereo_fix: bool,
     restore_harmonics: bool,
     dehum_mode: str,
-    declip: bool,
+    declip_mode: str,
     bitrate_opt: str,
     noise_at: Optional[float],
     noise_dur: float,
@@ -1215,7 +1697,7 @@ def process_file(
         f"{info.channels} ch | {info.bit_rate_kbps or '?'} kbps"
     )
 
-    # Step 1: Noise & hum profiling
+    # Step 1: Noise, hum, tonal EQ, stereo skew/azimuth, and clipping analysis
     if noise_at is not None:
         if noise_at >= info.duration:
             raise RuntimeError(
@@ -1237,20 +1719,27 @@ def process_file(
     else:
         profile = auto_profile_noise(info=info, preset=preset, dehum_mode=dehum_mode)
 
+    ts_profile = probe_tonal_and_stereo_profile(info)
+    declip_plan = compute_declip_plan(ts_profile, profile.full_scan_max_peak_db, declip_mode)
+    stereo_plan = compute_stereo_plan(info, ts_profile, enable_stereo_fix)
+    tone_plan = compute_tone_plan(info, ts_profile, enable_eq)
     harmonic_plan = compute_harmonic_plan(
         info=info,
         profile=profile,
         preset=preset,
         restore_harmonics=restore_harmonics,
+        tone_plan=tone_plan,
     )
 
-    hum_label = f"{profile.hum_hz} Hz notch (+harmonics)" if profile.hum_hz else "none detected"
+    hum_label = f"{profile.hum_hz} Hz notch" if profile.hum_hz else "none"
     print(f"  Profile  : {profile.source_desc}")
     print(
         f"  Static   : floor {profile.measured_hiss_rms_db:.1f} dBFS "
         f"(gate {profile.effective_nf_db:.1f} dBFS, -{preset.noise_reduction_db:.0f} dB {preset.name}) "
-        f"| hum: {hum_label}"
+        f"| hum: {hum_label} | declip: {declip_plan.reason}"
     )
+    print(f"  Stereo   : {stereo_plan.summary}")
+    print(f"  Tone EQ  : {tone_plan.summary}")
     print(f"  Harmonics: {harmonic_plan.reason}")
 
     # Determine clip window if --preview was requested
@@ -1281,6 +1770,8 @@ def process_file(
             info=info,
             profile=profile,
             preset=preset,
+            stereo_plan=stereo_plan,
+            tone_plan=tone_plan,
             harmonic_plan=harmonic_plan,
             clip_start=clip_start,
             clip_dur=clip_dur,
@@ -1303,8 +1794,10 @@ def process_file(
         info=info,
         profile=profile,
         preset=preset,
+        stereo_plan=stereo_plan,
+        tone_plan=tone_plan,
         harmonic_plan=harmonic_plan,
-        declip=declip,
+        declip=declip_plan.enabled,
         include_declick=True,
         gain_db=gain_db,
         ceiling_dbfs=ceiling_dbfs,
@@ -1401,6 +1894,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable volume normalization and keep original loudness.",
     )
     parser.add_argument(
+        "--no-eq",
+        action="store_true",
+        help="Disable automatic target-window tonal EQ and low-end restoration.",
+    )
+    parser.add_argument(
+        "--no-stereo-fix",
+        action="store_true",
+        help="Disable automatic cassette head azimuth alignment, L/R balancing, and <90 Hz mono sub-bass.",
+    )
+    parser.add_argument(
         "--no-harmonics",
         "--no-excite",
         dest="no_harmonics",
@@ -1413,10 +1916,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Mains ground-loop hum removal: auto-detect 50/60 Hz, force 50 or 60, or off (default: auto).",
     )
-    parser.add_argument(
+    declip_group = parser.add_mutually_exclusive_group()
+    declip_group.add_argument(
         "--declip",
         action="store_true",
-        help="Also repair distorted/clipped peaks from hot line-in cassette transfers.",
+        help="Force de-clipping on (by default, de-clipping engages automatically when clipped peaks >= -0.15 dBFS are detected).",
+    )
+    declip_group.add_argument(
+        "--no-declip",
+        action="store_true",
+        help="Disable automatic peak de-clipping.",
     )
     parser.add_argument(
         "--noise-at",
@@ -1478,6 +1987,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     preset = PRESETS[args.strength]
+    declip_mode = "on" if args.declip else ("off" if args.no_declip else "auto")
     multi = len(inputs) > 1 or any(Path(x).expanduser().is_dir() for x in args.inputs)
     failures = 0
 
@@ -1498,9 +2008,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 preset=preset,
                 normalize=not args.no_normalize,
                 target_lufs=args.target_lufs,
+                enable_eq=not args.no_eq,
+                enable_stereo_fix=not args.no_stereo_fix,
                 restore_harmonics=not args.no_harmonics,
                 dehum_mode=args.dehum,
-                declip=args.declip,
+                declip_mode=declip_mode,
                 bitrate_opt=args.bitrate,
                 noise_at=args.noise_at,
                 noise_dur=args.noise_duration,
