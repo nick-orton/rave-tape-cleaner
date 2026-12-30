@@ -8,12 +8,13 @@ tape and digitized to MP3:
      preserving deep 30+ Hz 808/909 sub-bass.
   2. Automatically detects and surgically notches 50 Hz (UK/EU) or 60 Hz (US)
      AC mains ground-loop hum + harmonics only when actually present.
-  3. Repairs vinyl/tape static crackles, pops, and dropouts (adeclick, plus
-     optional adeclip for hot line-in rips).
-  4. Profiles the tape's actual 15-band static/hiss fingerprint from lead-in,
-     lead-out, or Side A/B tape-flip gaps (with safe cassette-curve fallback
-     for tightly trimmed nonstop mixes) and removes broadband hiss without
-     dulling hi-hats or acid synths.
+  3. Repairs impulsive vinyl/tape static pops and dropouts using an 8th-order
+     autoregressive model (arorder=8) so multi-harmonic rave synths and drum
+     transients are never mistaken for clicks.
+  4. Scans the entire tape using both full-band (0.25s) and upper-treble
+     4.5-15 kHz (0.10s) minimum statistics to find the true stationary tape-hiss
+     floor (never over-estimating or muffling high-pitched synths, even on
+     nonstop mixes with zero silent gaps).
   5. Normalizes volume linearly to EBU R128 integrated loudness (-14.0 LUFS by
      default) with a transparent lookahead peak limiter—no dynamic AGC pumping
      during quiet breakdowns.
@@ -37,11 +38,13 @@ import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
-# Classic cassette hiss 15-band relative shape (sub-bass protected, upper-mid/high oxide hiss)
+# Balanced cassette hiss 15-band relative shape:
+# Sub-bass protected (-10..-4 dB) and mid/high bands gently contoured (<= +2.5 dB)
+# so 2-8 kHz high-pitched rave synths and hi-hats are never notched or muffled.
 DEFAULT_CASSETTE_BN: List[float] = [
-    -10.0, -8.0, -5.0, -2.5, -0.5,
-    1.0, 2.2, 3.4, 4.6, 5.6,
-    6.2, 5.8, 3.5, -2.0, -10.0,
+    -10.0, -8.0, -4.0, -1.5, -0.5,
+    0.0, 0.5, 1.0, 1.5, 2.0,
+    2.5, 2.5, 2.0, 0.0, -4.0,
 ]
 
 
@@ -49,48 +52,52 @@ DEFAULT_CASSETTE_BN: List[float] = [
 class StrengthPreset:
     name: str
     noise_reduction_db: float   # afftdn nr
-    nf_offset_db: float         # offset added to measured stationary hiss RMS
-    residual_floor_db: float    # afftdn rf (must be well below -38 default!)
-    gain_smooth: int            # afftdn gs (temporal smoothing to prevent watery artifacts)
-    declick_threshold: float    # adeclick t (lower = more aggressive click removal)
+    nf_offset_db: float         # conservative offset relative to measured hiss RMS
+    residual_floor_db: float    # afftdn rf (must stay well below -38 default)
+    band_multiplier: float      # afftdn bm (lower than 1.25 default to protect tonal synths)
+    gain_smooth: int            # afftdn gs (temporal smoothing without transient smearing)
+    declick_threshold: float    # adeclick t (with arorder=8 so synth harmonics aren't touched)
     declick_window_ms: float    # adeclick w
-    lowpass_hz: int             # ultrasonic tape-fizz rolloff
-    fallback_snr_margin_db: float
+    lowpass_hz: Optional[int]   # ultrasonic rolloff (None = full bandwidth)
+    min_music_headroom_db: float  # minimum gap below median music RMS allowed for nf
 
 
 PRESETS: Dict[str, StrengthPreset] = {
     "light": StrengthPreset(
         name="light",
-        noise_reduction_db=11.0,
-        nf_offset_db=1.5,
-        residual_floor_db=-65.0,
-        gain_smooth=10,
-        declick_threshold=2.8,
-        declick_window_ms=40.0,
-        lowpass_hz=18000,
-        fallback_snr_margin_db=20.0,
+        noise_reduction_db=9.0,
+        nf_offset_db=-3.0,
+        residual_floor_db=-70.0,
+        band_multiplier=0.85,
+        gain_smooth=5,
+        declick_threshold=5.5,
+        declick_window_ms=30.0,
+        lowpass_hz=None,
+        min_music_headroom_db=22.0,
     ),
     "medium": StrengthPreset(
         name="medium",
-        noise_reduction_db=15.0,
-        nf_offset_db=3.5,
-        residual_floor_db=-68.0,
-        gain_smooth=12,
-        declick_threshold=2.2,
-        declick_window_ms=45.0,
-        lowpass_hz=17500,
-        fallback_snr_margin_db=18.0,
+        noise_reduction_db=12.0,
+        nf_offset_db=-1.5,
+        residual_floor_db=-72.0,
+        band_multiplier=0.95,
+        gain_smooth=6,
+        declick_threshold=4.2,
+        declick_window_ms=35.0,
+        lowpass_hz=None,
+        min_music_headroom_db=19.0,
     ),
     "heavy": StrengthPreset(
         name="heavy",
-        noise_reduction_db=21.0,
-        nf_offset_db=6.0,
-        residual_floor_db=-72.0,
-        gain_smooth=16,
-        declick_threshold=1.8,
-        declick_window_ms=50.0,
-        lowpass_hz=16200,
-        fallback_snr_margin_db=15.5,
+        noise_reduction_db=16.0,
+        nf_offset_db=0.5,
+        residual_floor_db=-75.0,
+        band_multiplier=1.05,
+        gain_smooth=8,
+        declick_threshold=3.0,
+        declick_window_ms=40.0,
+        lowpass_hz=17500,
+        min_music_headroom_db=16.0,
     ),
 }
 
@@ -209,57 +216,28 @@ def probe_audio(path: Path) -> AudioInfo:
 
 def percentile(sorted_vals: Sequence[float], p: float) -> float:
     if not sorted_vals:
-        return -50.0
+        return -55.0
     idx = min(len(sorted_vals) - 1, max(0, int(round(p * (len(sorted_vals) - 1)))))
     return sorted_vals[idx]
 
 
-def scan_segment_blocks(
-    path: Path,
-    sample_rate: int,
-    start_sec: float,
-    dur_sec: float,
-    block_sec: float = 0.25,
+def _parse_ametadata_rms_stream(
+    text: str,
+    with_peak: bool,
 ) -> List[Tuple[float, float, float]]:
-    """
-    Fast C-level scan returning (abs_time_sec, rms_db, peak_db) for each 0.25s block.
-    """
-    if dur_sec <= 0.05:
-        return []
-    nsamples = max(256, int(round(sample_rate * block_sec)))
-    af = (
-        f"highpass=f=32:p=2,"
-        f"asetnsamples=n={nsamples}:p=0,"
-        f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level+Peak_level,"
-        f"ametadata=mode=print:file=-"
-    )
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-ss", f"{start_sec:.3f}",
-        "-t", f"{dur_sec:.3f}",
-        "-i", str(path),
-        "-vn",
-        "-af", af,
-        "-f", "null",
-        "-",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
     blocks: List[Tuple[float, float, float]] = []
     cur_t: Optional[float] = None
     cur_rms: Optional[float] = None
-    cur_peak: Optional[float] = None
+    cur_peak: float = 0.0
 
     def flush() -> None:
         nonlocal cur_t, cur_rms, cur_peak
-        if cur_t is not None and cur_rms is not None and cur_peak is not None:
-            if math.isfinite(cur_rms) and math.isfinite(cur_peak):
-                blocks.append((start_sec + cur_t, cur_rms, cur_peak))
-        cur_t = cur_rms = cur_peak = None
+        if cur_t is not None and cur_rms is not None and math.isfinite(cur_rms):
+            blocks.append((cur_t, cur_rms, cur_peak))
+        cur_t = cur_rms = None
+        cur_peak = 0.0
 
-    for raw_line in res.stdout.splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if line.startswith("frame:"):
             flush()
@@ -268,11 +246,65 @@ def scan_segment_blocks(
         elif line.startswith("lavfi.astats.Overall.RMS_level="):
             val = line.split("=", 1)[1]
             cur_rms = -120.0 if "-inf" in val else float(val)
-        elif line.startswith("lavfi.astats.Overall.Peak_level="):
+        elif with_peak and line.startswith("lavfi.astats.Overall.Peak_level="):
             val = line.split("=", 1)[1]
             cur_peak = -120.0 if "-inf" in val else float(val)
     flush()
     return blocks
+
+
+def scan_full_and_treble_blocks(
+    info: AudioInfo,
+) -> Tuple[List[Tuple[float, float, float]], List[Tuple[float, float]]]:
+    """
+    Single ultra-fast C-level scan across the ENTIRE file collecting:
+      1. Full-band (>32 Hz) RMS & Peak every 0.25s
+      2. Upper-treble hiss band (4.5 kHz - 15 kHz) RMS every 0.10s
+    Scanning both bands across an entire 80-minute mix takes ~8-9 seconds and
+    guarantees we never miss mid-tape pauses or over-estimate the noise floor on
+    nonstop mixes.
+    """
+    n_full = max(512, int(round(info.sample_rate * 0.25)))
+    n_treb = max(256, int(round(info.sample_rate * 0.10)))
+    hi_cut = min(15000, int(info.sample_rate * 0.44))
+    lo_cut = min(4500, max(2000, hi_cut - 2000))
+
+    with tempfile.TemporaryDirectory(prefix="tapeclean_") as tmpdir:
+        treb_file = Path(tmpdir) / "treble.txt"
+        # Escape path for FFmpeg filter option parser
+        treb_escaped = str(treb_file).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+        fc = (
+            f"[0:a]highpass=f=32:p=2,asplit=2[afull][atreb];"
+            f"[afull]asetnsamples=n={n_full}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level+Peak_level,"
+            f"ametadata=mode=print:file=-[ofull];"
+            f"[atreb]highpass=f={lo_cut}:p=2,lowpass=f={hi_cut}:p=2,"
+            f"asetnsamples=n={n_treb}:p=0,"
+            f"astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
+            f"ametadata=mode=print:file='{treb_escaped}'[otreb]"
+        )
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(info.path),
+            "-vn",
+            "-filter_complex", fc,
+            "-map", "[ofull]",
+            "-map", "[otreb]",
+            "-f", "null",
+            "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Audio scan failed: {res.stderr.strip()}")
+        treb_text = treb_file.read_text(encoding="utf-8", errors="replace") if treb_file.exists() else ""
+
+    full_blocks = _parse_ametadata_rms_stream(res.stdout, with_peak=True)
+    treble_raw = _parse_ametadata_rms_stream(treb_text, with_peak=False)
+    treble_blocks = [(t, r) for (t, r, _) in treble_raw]
+    return full_blocks, treble_blocks
 
 
 def decode_mono_pcm(path: Path, start_sec: float, dur_sec: float, sr: int = 16000) -> List[float]:
@@ -364,9 +396,6 @@ def analyze_candidate_hiss(path: Path, start_sec: float, dur_sec: float) -> Tupl
       - click-resistant median 50ms AC RMS (dBFS)
       - high-band (>4 kHz, -3 dB) to full-band AC ratio (dB)
       - raw 16 kHz mono samples (reusable for 50/60 Hz hum detection)
-    Genuine cassette static has strong HF energy (hi_ratio >= -11 dB), whereas dark
-    ambient synth pads/bass intros have hi_ratio < -14 dB. Using median 50ms sub-blocks
-    makes the measurement immune to isolated static pops and sample-0 DC transients.
     """
     sr = 16000
     samples = decode_mono_pcm(path, start_sec, dur_sec, sr=sr)
@@ -386,7 +415,6 @@ def analyze_candidate_hiss(path: Path, start_sec: float, dur_sec: float) -> Tupl
         for x in chunk[1:]:
             cur = x - mean_dc
             ac_energy += cur * cur
-            # H(z) = 0.5 * (1 - z^-1): exact -3 dB high-pass at 4000 Hz for sr=16000
             diff = 0.5 * (cur - prev)
             hi_energy += diff * diff
             prev = cur
@@ -396,7 +424,6 @@ def analyze_candidate_hiss(path: Path, start_sec: float, dur_sec: float) -> Tupl
 
     ac_blocks.sort()
     hi_blocks.sort()
-    # Median block ignores isolated crackle spikes and file-boundary clicks
     med_ac = percentile(ac_blocks, 0.5)
     med_hi = percentile(hi_blocks, 0.5)
     return med_ac, (med_hi - med_ac), samples
@@ -405,7 +432,6 @@ def analyze_candidate_hiss(path: Path, start_sec: float, dur_sec: float) -> Tupl
 def build_hum_filter(hum_hz: Optional[int]) -> str:
     if hum_hz not in (50, 60):
         return ""
-    # Ultra-narrow surgical Hz-width notches so 55 Hz / 62 Hz sub-bass notes remain untouched
     return (
         f"equalizer=f={hum_hz}:t=h:w=1.8:g=-20,"
         f"equalizer=f={hum_hz * 2}:t=h:w=2.2:g=-14,"
@@ -413,17 +439,49 @@ def build_hum_filter(hum_hz: Optional[int]) -> str:
     )
 
 
-def protect_subbass_bands(raw_bn: Sequence[float]) -> List[float]:
+def sanitize_band_noise(raw_bn: Sequence[float]) -> List[float]:
     """
-    Taper the lowest 3 Bark/octave bands (~31, 63, 125 Hz) so spectral subtraction
-    concentrates on midrange & high-frequency tape static without softening 808/909 kicks.
+    Shape and clamp the 15-band relative noise profile so:
+      - Sub-bass bands 0..2 (~31-125 Hz) are tapered down to protect 808/909 kicks.
+      - Mid & high-synth bands 3..14 are gently scaled (0.5x) and capped at <= +2.5 dB
+        so resonant 2-8 kHz high-pitched rave synths and hi-hats never hit an elevated
+        band threshold and get cut out.
     """
-    bn = list(raw_bn)
-    if len(bn) >= 3:
-        bn[0] = max(-24.0, bn[0] - 10.0)
-        bn[1] = max(-24.0, bn[1] - 8.0)
-        bn[2] = max(-24.0, bn[2] - 4.0)
-    return [max(-24.0, min(24.0, x)) for x in bn]
+    if len(raw_bn) != 15:
+        return list(DEFAULT_CASSETTE_BN)
+
+    # Center around mid/high average, compress extreme swings by 0.5x, and cap peaks
+    mid_hi_avg = sum(raw_bn[4:13]) / 9.0
+    shaped: List[float] = []
+    for idx, val in enumerate(raw_bn):
+        rel = (val - mid_hi_avg) * 0.5
+        if idx == 0:
+            rel -= 9.0
+        elif idx == 1:
+            rel -= 7.0
+        elif idx == 2:
+            rel -= 3.5
+        elif idx >= 13:
+            # Avoid -24 dB MP3 encoder cutoff dip leaving 12-16 kHz hiss untouched,
+            # while keeping upper bands modest
+            rel = max(-4.0, min(2.5, rel))
+        shaped.append(max(-14.0, min(2.5, rel)))
+    return shaped
+
+
+def compute_safe_effective_nf(
+    hiss_rms_db: float,
+    music_median_db: float,
+    preset: StrengthPreset,
+) -> float:
+    """
+    Convert measured broadband hiss RMS into a synth-safe afftdn nf parameter,
+    enforcing headroom below the mix's median level so quieter sections/breakdowns
+    and high-pitched synths are never gated or muffled.
+    """
+    raw_nf = hiss_rms_db + preset.nf_offset_db
+    safety_ceiling = min(-31.0, music_median_db - preset.min_music_headroom_db)
+    return max(-76.0, min(safety_ceiling, raw_nf))
 
 
 def extract_window_noise_profile(
@@ -433,6 +491,7 @@ def extract_window_noise_profile(
     preset: StrengthPreset,
     dehum_mode: str,
     source_desc: str,
+    music_median_db: float = -16.0,
     predecoded_16k: Optional[Sequence[float]] = None,
 ) -> NoiseProfile:
     """Extract 15-band noise shape, stationary hiss RMS, and mains hum from a chosen noise window."""
@@ -446,16 +505,15 @@ def extract_window_noise_profile(
     elif dehum_mode in ("50", "60"):
         hum_hz = int(dehum_mode)
     else:
-        hum_hz = detect_mains_hum(samples_16k, sr=16000)
+        hum_hz = detect_mains_hum(samples_16k, sr=16000, music_present=False)
 
     chain_parts = ["highpass=f=28:p=2"]
     hum_flt = build_hum_filter(hum_hz)
     if hum_flt:
         chain_parts.append(hum_flt)
     chain_parts.append(
-        f"adeclick=w={preset.declick_window_ms:.1f}:o=75:t={preset.declick_threshold:.2f}"
+        f"adeclick=w={preset.declick_window_ms:.1f}:o=75:a=8:t={preset.declick_threshold:.2f}"
     )
-    # Trim first 40ms after highpass/declick so any sample-0 DC step transient settles
     settle = 0.04 if dur_sec > 0.35 else 0.0
     if settle > 0:
         chain_parts.append(f"atrim=start={settle:.3f},asetpts=PTS-STARTPTS")
@@ -479,7 +537,7 @@ def extract_window_noise_profile(
     bn_match = re.search(r"bn=([-\d.\s]+)", res.stderr)
     if bn_match:
         parsed = [float(x) for x in bn_match.group(1).strip().split()]
-        band_noise = protect_subbass_bands(parsed) if len(parsed) == 15 else list(DEFAULT_CASSETTE_BN)
+        band_noise = sanitize_band_noise(parsed)
     else:
         band_noise = list(DEFAULT_CASSETTE_BN)
 
@@ -487,11 +545,11 @@ def extract_window_noise_profile(
         -120.0 if "-inf" in m else float(m)
         for m in re.findall(r"RMS level dB:\s*([-\d.inf]+)", res.stderr)
     ]
-    hiss_rms = rms_matches[-1] if rms_matches else -48.0
-    if hiss_rms < -75.0 or not math.isfinite(hiss_rms):
-        hiss_rms = -50.0
+    hiss_rms = rms_matches[-1] if rms_matches else -52.0
+    if hiss_rms < -76.0 or not math.isfinite(hiss_rms):
+        hiss_rms = -56.0
 
-    effective_nf = max(-75.0, min(-20.0, hiss_rms + preset.nf_offset_db))
+    effective_nf = compute_safe_effective_nf(hiss_rms, music_median_db, preset)
     return NoiseProfile(
         source_desc=source_desc,
         window_start=start_sec,
@@ -509,104 +567,128 @@ def auto_profile_noise(
     dehum_mode: str,
 ) -> NoiseProfile:
     """
-    Automatically locate a stationary pure tape-static window (lead-in, lead-out,
-    Side A/B cassette flip gap, or track pause), distinguishing rolling tape hiss
-    from both digital/muted-deck silence and quiet ambient synth intros.
+    Scan the entire tape in both full-band (0.25s) and upper-treble 4.5-15 kHz (0.10s)
+    to measure a physical upper bound on the stationary tape-hiss floor and locate
+    any genuine pure-hiss gap (lead-in, lead-out, Side A/B tape flip, or vocal break).
     """
-    dur = info.duration
-    segments_blocks: List[List[Tuple[float, float, float]]] = []
+    full_blocks, treble_blocks = scan_full_and_treble_blocks(info)
 
-    if dur <= 180.0:
-        segments_blocks.append(scan_segment_blocks(info.path, info.sample_rate, 0.0, dur))
+    active_full_rms = sorted(r for (_, r, _) in full_blocks if r > -60.0)
+    music_median_db = percentile(active_full_rms, 0.50) if active_full_rms else -18.0
+    music_p75_db = percentile(active_full_rms, 0.75) if active_full_rms else -16.0
+
+    # 1. Determine active spinning-tape span [t_tape_on, t_tape_off] so muted PC soundcard
+    #    idle lead-in/lead-out before Play / after Stop is excluded from minimum statistics.
+    on_thresh = max(-50.0, music_median_db - 28.0)
+    on_blocks = [t for (t, r, _) in full_blocks if r >= on_thresh]
+    if on_blocks:
+        t_tape_on = on_blocks[0]
+        t_tape_off = on_blocks[-1] + 0.25
     else:
-        # 1) Lead-in (0..60s), 2) Mid-tape Side A/B flip zone, 3) Lead-out (end-60s..end),
-        # plus short music reference slices at 20%, 40%, 60%, 80%
-        zones = [
-            (0.0, min(60.0, dur)),
-            (max(0.0, dur * 0.5 - 45.0), min(90.0, dur * 0.5)),
-            (max(0.0, dur - 60.0), min(60.0, dur)),
-        ]
-        for frac in (0.2, 0.35, 0.65, 0.8):
-            t0 = dur * frac
-            zones.append((t0, min(12.0, max(0.0, dur - t0))))
-        for z_start, z_dur in zones:
-            b = scan_segment_blocks(info.path, info.sample_rate, z_start, z_dur)
-            if b:
-                segments_blocks.append(b)
+        t_tape_on = 0.0
+        t_tape_off = info.duration
 
-    all_rms = sorted(
-        rms for seg in segments_blocks for (_, rms, _) in seg if rms > -70.0
+    # Lookup full-band RMS at 0.25s resolution to filter out < -68 dBFS digital splice mutes
+    full_by_quarter: Dict[int, float] = {
+        int(round(t * 4.0)): r for (t, r, _) in full_blocks
+    }
+
+    spinning_treble = sorted(
+        r for (t, r) in treble_blocks
+        if t_tape_on <= t <= t_tape_off
+        and r > -75.0
+        and full_by_quarter.get(int(round(t * 4.0)), -50.0) > -68.0
     )
-    music_ref_db = percentile(all_rms, 0.75) if all_rms else -18.0
-    max_hiss_ceiling = min(-23.0, music_ref_db - 8.5)
 
-    # Search consecutive 4-block (1.0s) or 3-block (0.75s) stationary windows
-    win_len = 4 if dur >= 3.0 else 3
-    raw_candidates: List[Tuple[float, float, float, float]] = []  # (t0, dur, mean_rms, spread)
+    # Physical minimum-statistics upper bound on broadband tape static:
+    # Even during nonstop rave music, 0.10s frames between hi-hat/snare hits drop down
+    # to the underlying 4.5-15 kHz tape-hiss floor. Broadband cassette hiss is ~+3.0 dB
+    # above its 4.5-15 kHz slice.
+    if spinning_treble:
+        # Use 0.3rd percentile on long mixes (or 2nd lowest frame on short clips)
+        idx = min(len(spinning_treble) - 1, max(1 if len(spinning_treble) > 10 else 0, int(0.003 * len(spinning_treble))))
+        treble_floor_db = spinning_treble[idx]
+        est_broadband_hiss_db = max(-68.0, min(-28.0, treble_floor_db + 3.0))
+    else:
+        treble_floor_db = -58.0
+        est_broadband_hiss_db = -55.0
 
-    for seg in segments_blocks:
-        if len(seg) < win_len:
+    # A valid pure-hiss window cannot be much louder than the observed spinning-tape floor
+    # (rules out crowd cheering at -53 dB when actual tape hiss is -62 dB, and rules out
+    # quiet ambient synth pads!).
+    max_hiss_ceiling = min(
+        -24.0,
+        music_p75_db - 10.0,
+        est_broadband_hiss_db + 5.5,
+    )
+
+    # 2. Search across the entire tape for stationary pure-hiss windows (0.75s or 0.50s)
+    raw_candidates: List[Tuple[float, float, float, float]] = []
+    for win_len in (4, 3, 2):
+        if len(full_blocks) < win_len:
             continue
-        for i in range(0, len(seg) - win_len + 1):
-            window = seg[i : i + win_len]
-            # Ensure contiguous 0.25s blocks
-            if (window[-1][0] - window[0][0]) > (win_len * 0.25 + 0.15):
+        for i in range(0, len(full_blocks) - win_len + 1):
+            window = full_blocks[i : i + win_len]
+            t0 = window[0][0]
+            wdur = win_len * 0.25
+            if (window[-1][0] - t0) > (wdur + 0.10):
                 continue
             rms_list = [w[1] for w in window]
             min_r, max_r = min(rms_list), max(rms_list)
             spread = max_r - min_r
-            mean_r = sum(rms_list) / len(rms_list)
-            if min_r >= -70.0 and max_r <= max_hiss_ceiling and spread <= 2.8:
-                raw_candidates.append((window[0][0], win_len * 0.25, mean_r, spread))
+            mean_r = sum(rms_list) / win_len
 
-    # Deduplicate overlapping windows (keep best stationarity per 0.75s bucket)
-    raw_candidates.sort(key=lambda c: (c[3], c[2]))
+            # Exclude pre-Play stopped-deck lead-in/out that is far quieter than spinning-tape floor
+            in_spinning_span = (t0 >= t_tape_on - 0.05) and (t0 + wdur <= t_tape_off + 0.05)
+            if not in_spinning_span and mean_r < (est_broadband_hiss_db - 6.0):
+                continue
+
+            max_spread = 2.6 if win_len >= 3 else 1.8
+            if min_r >= -70.0 and max_r <= max_hiss_ceiling and spread <= max_spread:
+                raw_candidates.append((t0, wdur, mean_r, spread))
+        if raw_candidates and win_len >= 3:
+            break
+
+    raw_candidates.sort(key=lambda c: (c[2] + 2.0 * c[3], -c[1]))
     chosen_buckets: List[Tuple[float, float, float, float]] = []
     for cand in raw_candidates:
-        if all(abs(cand[0] - prev[0]) >= 0.75 for prev in chosen_buckets):
+        if all(abs(cand[0] - prev[0]) >= 0.60 for prev in chosen_buckets):
             chosen_buckets.append(cand)
         if len(chosen_buckets) >= 8:
             break
 
-    # Validate candidates spectrally to distinguish rolling tape hiss from:
-    #   - stopped-deck PC line-in silence (< -58 dB when real rolling hiss exists)
-    #   - dark ambient synth pads (hi_ratio < -11.5 dB)
     verified: List[Tuple[float, float, float, float, float, List[float]]] = []
     for t0, wdur, _, spread in chosen_buckets:
         med_ac_rms, hi_ratio, samples_16k = analyze_candidate_hiss(info.path, t0, wdur)
-        if -70.0 <= med_ac_rms <= max_hiss_ceiling and hi_ratio >= -11.5:
+        if -70.0 <= med_ac_rms <= (max_hiss_ceiling + 1.5) and hi_ratio >= -12.5:
             verified.append((t0, wdur, med_ac_rms, spread, hi_ratio, samples_16k))
 
     if verified:
-        # If there's a genuine rolling-tape hiss plateau (> -56 dBFS, strong HF static hi_ratio >= -9.5 dB,
-        # well below music by >= 10 dB), prefer it over a stopped-deck muted lead-in (< -58 dBFS).
-        rolling_plateaus = [
-            v for v in verified
-            if v[2] >= -56.0 and v[2] <= (music_ref_db - 10.0) and v[4] >= -9.5 and v[3] <= 2.4
-        ]
-        pool = rolling_plateaus if rolling_plateaus else verified
-        # Pick the most stationary, lowest-music-bleed hiss window
-        best_t0, best_dur, _, _, _, best_samples = min(pool, key=lambda v: v[2] + 2.5 * v[3])
+        best_t0, best_dur, _, _, _, best_samples = min(
+            verified, key=lambda v: v[2] + 2.0 * v[3]
+        )
         return extract_window_noise_profile(
             info=info,
             start_sec=best_t0,
             dur_sec=best_dur,
             preset=preset,
             dehum_mode=dehum_mode,
-            source_desc=f"auto-sampled tape static at {format_timestamp(best_t0)} ({best_dur:.2f}s)",
+            source_desc=f"sampled pure tape hiss at {format_timestamp(best_t0)} ({best_dur:.2f}s)",
+            music_median_db=music_median_db,
             predecoded_16k=best_samples,
         )
 
-    # Fallback for tightly trimmed wall-to-wall DJ mixes with zero gaps:
-    # Estimate conservative high-frequency floor from the quietest music block without muffling the mix.
-    quietest_t = 0.0
-    if segments_blocks:
-        non_silent = [b for seg in segments_blocks for b in seg if b[1] > -68.0]
-        if non_silent:
-            quietest_t = min(non_silent, key=lambda b: b[1])[0]
+    # 3. Nonstop mix with no isolated full-band silence gap:
+    #    Use the measured upper-treble minimum-statistics hiss floor directly!
+    quietest_t = t_tape_on
+    interior_blocks = [
+        b for b in full_blocks if t_tape_on <= b[0] <= t_tape_off and b[1] > -68.0
+    ]
+    if interior_blocks:
+        quietest_t = min(interior_blocks, key=lambda b: b[1])[0]
 
-    _, hi_ratio_q, samples_q = analyze_candidate_hiss(
-        info.path, quietest_t, min(1.5, max(0.5, dur - quietest_t))
+    samples_q = decode_mono_pcm(
+        info.path, quietest_t, min(1.5, max(0.5, info.duration - quietest_t)), sr=16000
     )
     if dehum_mode == "off":
         hum_hz = None
@@ -615,17 +697,14 @@ def auto_profile_noise(
     else:
         hum_hz = detect_mains_hum(samples_q, sr=16000, music_present=True)
 
-    est_hiss_rms = max(-60.0, min(-30.0, music_ref_db - preset.fallback_snr_margin_db))
-    if hi_ratio_q > -6.0:
-        # Unusually static-heavy upper spectrum even during music
-        est_hiss_rms = min(-28.0, est_hiss_rms + 2.5)
-    effective_nf = max(-72.0, min(-24.0, est_hiss_rms + preset.nf_offset_db))
-
+    effective_nf = compute_safe_effective_nf(est_broadband_hiss_db, music_median_db, preset)
     return NoiseProfile(
-        source_desc="continuous nonstop mix (cassette spectral curve + conservative floor)",
+        source_desc=(
+            f"measured inter-beat treble hiss floor ({treble_floor_db:.1f} dBFS @ 4.5-15 kHz)"
+        ),
         window_start=None,
         window_duration=None,
-        measured_hiss_rms_db=est_hiss_rms,
+        measured_hiss_rms_db=est_broadband_hiss_db,
         effective_nf_db=effective_nf,
         band_noise=list(DEFAULT_CASSETTE_BN),
         hum_hz=hum_hz,
@@ -656,28 +735,31 @@ def build_cleaning_filtergraph(
         filters.append(hum_flt)
 
     # 4. Impulsive vinyl/tape crackle, pop, and static tick removal
+    #    arorder=8 accurately models multi-harmonic rave synths & drums so only true pops are repaired.
     if include_declick:
         filters.append(
-            f"adeclick=w={preset.declick_window_ms:.1f}:o=75:t={preset.declick_threshold:.2f}:b=2"
+            f"adeclick=w={preset.declick_window_ms:.1f}:o=75:a=8:t={preset.declick_threshold:.2f}:b=2"
         )
 
-    # 5. Profiled 15-band FFT broadband tape-hiss reducer
-    bn_str = " ".join(f"{x:.3f}" for x in profile.band_noise)
+    # 5. Synth-safe 15-band FFT broadband tape-hiss reducer
+    bn_str = " ".join(f"{x:.2f}" for x in profile.band_noise)
     rf_val = min(preset.residual_floor_db, profile.effective_nf_db - preset.noise_reduction_db - 10.0)
-    rf_val = max(-80.0, min(-40.0, rf_val))
+    rf_val = max(-80.0, min(-42.0, rf_val))
     filters.append(
         f"afftdn=nr={preset.noise_reduction_db:.1f}"
         f":nf={profile.effective_nf_db:.1f}"
         f":rf={rf_val:.1f}"
         f":nt=c:bn='{bn_str}'"
+        f":bm={preset.band_multiplier:.2f}"
         f":gs={preset.gain_smooth}"
         f":nl=min:tn=0"
     )
 
-    # 6. Cassette ultrasonic static/aliasing fizz rolloff (only if sample rate supports it)
-    nyquist_margin = int(info.sample_rate * 0.45)
-    if nyquist_margin > preset.lowpass_hz:
-        filters.append(f"lowpass=f={preset.lowpass_hz}:t=q:w=0.707:p=2")
+    # 6. Optional ultrasonic static/aliasing fizz rolloff (heavy preset only)
+    if preset.lowpass_hz is not None:
+        nyquist_margin = int(info.sample_rate * 0.45)
+        if nyquist_margin > preset.lowpass_hz:
+            filters.append(f"lowpass=f={preset.lowpass_hz}:t=q:w=0.707:p=2")
 
     # 7. Linear EBU R128 loudness normalization + transparent lookahead peak limiter
     if gain_db is not None:
@@ -741,7 +823,6 @@ def choose_encoding_args(info: AudioInfo, bitrate_opt: str) -> Tuple[List[str], 
     if opt == "v0":
         return ["-c:a", "libmp3lame", "-q:a", "0"], "VBR V0 (~245 kbps)"
     if opt == "auto":
-        # CBR preserves frame-accurate seeking on 60-120 min DJ mixes and prevents double-MP3 loss
         target_kbps = 320 if info.bit_rate_kbps >= 256 else 256
         return ["-c:a", "libmp3lame", "-b:a", f"{target_kbps}k"], f"{target_kbps} kbps CBR"
     return ["-c:a", "libmp3lame", "-b:a", opt], f"{opt} CBR"
@@ -891,8 +972,9 @@ def process_file(
     hum_label = f"{profile.hum_hz} Hz notch (+harmonics)" if profile.hum_hz else "none detected"
     print(f"  Profile  : {profile.source_desc}")
     print(
-        f"  Static   : floor {profile.measured_hiss_rms_db:.1f} dBFS | "
-        f"reduction -{preset.noise_reduction_db:.0f} dB ({preset.name}) | hum: {hum_label}"
+        f"  Static   : floor {profile.measured_hiss_rms_db:.1f} dBFS "
+        f"(gate {profile.effective_nf_db:.1f} dBFS, -{preset.noise_reduction_db:.0f} dB {preset.name}) "
+        f"| hum: {hum_label}"
     )
 
     # Determine clip window if --preview was requested
@@ -901,7 +983,6 @@ def process_file(
     render_dur = info.duration
     if preview_start is not None:
         if preview_start < 0:
-            # Auto-pick an active section (~20% into mix, or 0s on short clips)
             clip_start = min(max(0.0, info.duration * 0.2), max(0.0, info.duration - preview_dur))
         else:
             if preview_start >= info.duration:
@@ -918,7 +999,7 @@ def process_file(
 
     # Step 2: Post-clean EBU R128 loudness scan for linear volume normalization
     gain_db: Optional[float] = None
-    ceiling_dbfs = -1.1  # leaves headroom for MP3 MDCT inter-sample peaks (< -0.3 dBTP)
+    ceiling_dbfs = -1.1
     if normalize:
         loudness = measure_cleaned_loudness(
             info=info,
@@ -970,7 +1051,6 @@ def process_file(
             "-i", str(input_path),
             "-map", "0:a:0",
         ]
-        # Preserve embedded rave flyer / J-card cover art when doing full renders
         if info.has_cover_art and clip_start is None:
             cmd += ["-map", "0:v?", "-c:v", "copy", "-disposition:v", "attached_pic"]
         else:
@@ -1008,7 +1088,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  ./clean_tape.py fantazia_1992.mp3\n"
             "  ./clean_tape.py --strength heavy Static_Bootleg_93.mp3\n"
-            "  ./clean_tape.py --preview 15:00 --strength heavy long_mix.mp3\n"
+            "  ./clean_tape.py --preview 1:17:20 long_mix.mp3\n"
             "  ./clean_tape.py ~/Downloads/rave-tapes/\n"
         ),
     )

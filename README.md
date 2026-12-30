@@ -50,8 +50,8 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
 
 1. **Subsonic & DC Cleanup**: 28 Hz Butterworth high-pass removes DC offset and turntable/capstan rumble while leaving 30+ Hz 808/909 sub-bass intact.
 2. **Auto 50/60 Hz Ground-Loop De-Hum**: Detects UK/EU (50 Hz) or US (60 Hz) mains hum and applies narrow surgical notches only when hum is actually present.
-3. **Crackle & Pop Repair**: Autoregressive de-clicking (`adeclick`) repairs static ticks, vinyl pops, and oxide dropouts before spectral denoising.
-4. **15-Band Spectral Hiss Profiling**: Automatically finds stationary tape static (lead-in, lead-out, or Side A/B flip gap—ignoring muted soundcard lead-ins) to build a custom 15-band noise fingerprint (`afftdn`) with sub-bass protection and temporal gain smoothing so hi-hats and acid synths don't sound watery.
+3. **Synth-Safe Crackle & Pop Repair**: 8th-order autoregressive de-clicking (`adeclick` with `arorder=8`) models multi-harmonic rave synths and drum transients so only genuine static pops, vinyl ticks, and oxide dropouts are repaired.
+4. **Full-Tape Dual-Band Hiss Profiling**: Scans the entire mix using both full-band (`0.25s`) and upper-treble `4.5–15 kHz` (`0.10s`) minimum statistics to measure the true stationary tape-hiss floor (even on nonstop DJ mixes with zero silent gaps) and extracts a contoured 15-band noise profile (`afftdn`) that removes static without cutting or muffling high-pitched rave synths and hi-hats.
 5. **Linear Loudness Normalization**: Measures post-clean EBU R128 integrated loudness (`LUFS`) and applies constant linear gain + lookahead peak limiting (`-14.0 LUFS` default), preserving ID3 tags and embedded flyer artwork.
 
 ## Requirements
