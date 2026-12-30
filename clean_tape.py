@@ -15,10 +15,14 @@ tape and digitized to MP3:
      4.5-15 kHz (0.10s) minimum statistics to find the true stationary tape-hiss
      floor (never over-estimating or muffling high-pitched synths, even on
      nonstop mixes with zero silent gaps).
-  5. Normalizes volume linearly to EBU R128 integrated loudness (-14.0 LUFS by
+  5. Adaptively restores upper instrument harmonics (6-16.5 kHz) lost to
+     spectral denoising or cassette oxide rolloff using a noise-gated parallel
+     harmonic exciter—automatically bypassed on clean or already-bright tapes
+     and silent during quiet gaps.
+  6. Normalizes volume linearly to EBU R128 integrated loudness (-14.0 LUFS by
      default) with a transparent lookahead peak limiter—no dynamic AGC pumping
      during quiet breakdowns.
-  6. Outputs <original-name>-clean.mp3 while preserving ID3 tags & flyer art.
+  7. Outputs <original-name>-clean.mp3 while preserving ID3 tags & flyer art.
 """
 
 from __future__ import annotations
@@ -121,6 +125,17 @@ class NoiseProfile:
     effective_nf_db: float
     band_noise: List[float]
     hum_hz: Optional[int]
+    music_median_db: float = -17.5
+    treble_median_db: float = -33.0
+
+
+@dataclass(frozen=True)
+class HarmonicPlan:
+    enabled: bool
+    strength: float
+    wet_gain_db: float
+    gate_db: float
+    reason: str
 
 
 @dataclass
@@ -491,7 +506,8 @@ def extract_window_noise_profile(
     preset: StrengthPreset,
     dehum_mode: str,
     source_desc: str,
-    music_median_db: float = -16.0,
+    music_median_db: float = -17.5,
+    treble_median_db: float = -33.0,
     predecoded_16k: Optional[Sequence[float]] = None,
 ) -> NoiseProfile:
     """Extract 15-band noise shape, stationary hiss RMS, and mains hum from a chosen noise window."""
@@ -558,6 +574,8 @@ def extract_window_noise_profile(
         effective_nf_db=effective_nf,
         band_noise=band_noise,
         hum_hz=hum_hz,
+        music_median_db=music_median_db,
+        treble_median_db=treble_median_db,
     )
 
 
@@ -608,9 +626,11 @@ def auto_profile_noise(
         # Use 0.3rd percentile on long mixes (or 2nd lowest frame on short clips)
         idx = min(len(spinning_treble) - 1, max(1 if len(spinning_treble) > 10 else 0, int(0.003 * len(spinning_treble))))
         treble_floor_db = spinning_treble[idx]
+        treble_median_db = percentile(spinning_treble, 0.50)
         est_broadband_hiss_db = max(-68.0, min(-28.0, treble_floor_db + 3.0))
     else:
         treble_floor_db = -58.0
+        treble_median_db = music_median_db - 15.5
         est_broadband_hiss_db = -55.0
 
     # A valid pure-hiss window cannot be much louder than the observed spinning-tape floor
@@ -675,6 +695,7 @@ def auto_profile_noise(
             dehum_mode=dehum_mode,
             source_desc=f"sampled pure tape hiss at {format_timestamp(best_t0)} ({best_dur:.2f}s)",
             music_median_db=music_median_db,
+            treble_median_db=treble_median_db,
             predecoded_16k=best_samples,
         )
 
@@ -708,6 +729,73 @@ def auto_profile_noise(
         effective_nf_db=effective_nf,
         band_noise=list(DEFAULT_CASSETTE_BN),
         hum_hz=hum_hz,
+        music_median_db=music_median_db,
+        treble_median_db=treble_median_db,
+    )
+
+
+def compute_harmonic_plan(
+    info: AudioInfo,
+    profile: NoiseProfile,
+    preset: StrengthPreset,
+    restore_harmonics: bool,
+) -> HarmonicPlan:
+    """
+    Adaptively scale post-denoise harmonic restoration (6-16.5 kHz) based on:
+      1. Denoiser intrusion into the treble band (treble_median_db - effective_nf_db).
+      2. Cassette high-frequency dullness vs. Dolby-B treble hype (treble_median_db - music_median_db).
+    """
+    if not restore_harmonics:
+        return HarmonicPlan(False, 0.0, -60.0, -50.0, "disabled (--no-harmonics)")
+    if info.sample_rate < 24000:
+        return HarmonicPlan(False, 0.0, -60.0, -50.0, "bypassed (sample rate < 24 kHz)")
+
+    treble_snr_db = profile.treble_median_db - profile.effective_nf_db
+    treble_tilt_db = profile.treble_median_db - profile.music_median_db
+
+    # Guard against already treble-hyped transfers (e.g. Dolby B recorded on, played back off)
+    if treble_tilt_db >= -9.0:
+        return HarmonicPlan(
+            False,
+            0.0,
+            -60.0,
+            -50.0,
+            f"bypassed (source already treble-bright, tilt {treble_tilt_db:+.1f} dB)",
+        )
+    brightness_guard = max(0.0, min(1.0, (-9.0 - treble_tilt_db) / 3.5))
+
+    # 1. How deeply afftdn had to reach toward musical treble harmonics
+    intrusion = max(0.0, min(1.0, (26.0 - treble_snr_db) / 20.0))
+    nr_scale = max(0.70, min(1.25, preset.noise_reduction_db / 13.0))
+
+    # 2. Gentle recovery for oxide-worn / azimuth-dulled tapes even with moderate hiss
+    dullness = max(0.0, min(0.45, (-18.5 - treble_tilt_db) / 8.0))
+
+    strength = brightness_guard * max(0.0, min(1.0, intrusion * nr_scale + dullness))
+    if strength < 0.06:
+        return HarmonicPlan(
+            False,
+            0.0,
+            -60.0,
+            -50.0,
+            f"bypassed (treble SNR {treble_snr_db:.1f} dB — original harmonics intact)",
+        )
+
+    wet_gain_db = -16.5 + 10.5 * strength
+    gate_ceiling = min(-18.0, profile.treble_median_db - 3.0)
+    gate_db = min(
+        gate_ceiling,
+        max(profile.effective_nf_db + 1.5, profile.treble_median_db - 14.0, -58.0),
+    )
+    return HarmonicPlan(
+        enabled=True,
+        strength=strength,
+        wet_gain_db=wet_gain_db,
+        gate_db=gate_db,
+        reason=(
+            f"active ({strength * 100.0:.0f}% adaptive blend, "
+            f"gated @ {gate_db:.1f} dBFS -> 6-16.5 kHz overtones)"
+        ),
     )
 
 
@@ -715,29 +803,30 @@ def build_cleaning_filtergraph(
     info: AudioInfo,
     profile: NoiseProfile,
     preset: StrengthPreset,
+    harmonic_plan: Optional[HarmonicPlan] = None,
     declip: bool = False,
     include_declick: bool = True,
     gain_db: Optional[float] = None,
     ceiling_dbfs: float = -1.1,
 ) -> str:
-    filters: List[str] = [
+    pre_filters: List[str] = [
         # 1. Subsonic turntable/capstan rumble & DC offset removal (keeps >=30 Hz 808/909 sub-bass intact)
         "highpass=f=28:t=q:w=0.707:p=2",
     ]
 
     # 2. Optional analog/ADC brickwall clip restoration
     if declip:
-        filters.append("adeclip=w=55:o=75:a=8:t=10")
+        pre_filters.append("adeclip=w=55:o=75:a=8:t=10")
 
     # 3. Surgical 50 Hz or 60 Hz mains ground-loop hum notch (only if detected or requested)
     hum_flt = build_hum_filter(profile.hum_hz)
     if hum_flt:
-        filters.append(hum_flt)
+        pre_filters.append(hum_flt)
 
     # 4. Impulsive vinyl/tape crackle, pop, and static tick removal
     #    arorder=8 accurately models multi-harmonic rave synths & drums so only true pops are repaired.
     if include_declick:
-        filters.append(
+        pre_filters.append(
             f"adeclick=w={preset.declick_window_ms:.1f}:o=75:a=8:t={preset.declick_threshold:.2f}:b=2"
         )
 
@@ -745,7 +834,7 @@ def build_cleaning_filtergraph(
     bn_str = " ".join(f"{x:.2f}" for x in profile.band_noise)
     rf_val = min(preset.residual_floor_db, profile.effective_nf_db - preset.noise_reduction_db - 10.0)
     rf_val = max(-80.0, min(-42.0, rf_val))
-    filters.append(
+    pre_filters.append(
         f"afftdn=nr={preset.noise_reduction_db:.1f}"
         f":nf={profile.effective_nf_db:.1f}"
         f":rf={rf_val:.1f}"
@@ -755,28 +844,52 @@ def build_cleaning_filtergraph(
         f":nl=min:tn=0"
     )
 
+    post_filters: List[str] = []
+
     # 6. Optional ultrasonic static/aliasing fizz rolloff (heavy preset only)
     if preset.lowpass_hz is not None:
         nyquist_margin = int(info.sample_rate * 0.45)
         if nyquist_margin > preset.lowpass_hz:
-            filters.append(f"lowpass=f={preset.lowpass_hz}:t=q:w=0.707:p=2")
+            post_filters.append(f"lowpass=f={preset.lowpass_hz}:t=q:w=0.707:p=2")
 
     # 7. Linear EBU R128 loudness normalization + transparent lookahead peak limiter
     if gain_db is not None:
         if abs(gain_db) >= 0.05:
-            filters.append(f"volume={gain_db:.2f}dB")
+            post_filters.append(f"volume={gain_db:.2f}dB")
         limit_linear = 10.0 ** (ceiling_dbfs / 20.0)
-        filters.append(
+        post_filters.append(
             f"alimiter=limit={limit_linear:.6f}:attack=5:release=50:level=false:latency=true"
         )
 
-    return ",".join(filters)
+    # 5b. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz overtones from
+    #     surviving 2.5-7.8 kHz fundamentals only when signal exceeds the noise gate)
+    if harmonic_plan is not None and harmonic_plan.enabled:
+        ceil_hz = max(10000, min(16500, int(info.sample_rate * 0.44)))
+        sc_hi = min(7800, ceil_hz - 1500)
+        wet_hp = min(6000, ceil_hz - 2000)
+        gate_lin = max(0.0002, min(0.5, 10.0 ** (harmonic_plan.gate_db / 20.0)))
+        pre_chain = ",".join(pre_filters)
+        exciter_block = (
+            f"{pre_chain},asplit=2[dry][sc];"
+            f"[sc]highpass=f=2500:p=2,lowpass=f={sc_hi}:p=2,"
+            f"agate=threshold={gate_lin:.6f}:ratio=8:range=0:attack=1.5:release=60,"
+            f"aexciter=freq=3000:ceil={ceil_hz}:drive=7.5:blend=-1:amount=2.5:listen=1,"
+            f"highpass=f={wet_hp}:p=2,lowpass=f={ceil_hz}:p=2,"
+            f"volume={harmonic_plan.wet_gain_db:.2f}dB[wet];"
+            f"[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
+        )
+        if post_filters:
+            return f"{exciter_block},{','.join(post_filters)}"
+        return exciter_block
+
+    return ",".join(pre_filters + post_filters)
 
 
 def measure_cleaned_loudness(
     info: AudioInfo,
     profile: NoiseProfile,
     preset: StrengthPreset,
+    harmonic_plan: Optional[HarmonicPlan] = None,
     clip_start: Optional[float] = None,
     clip_dur: Optional[float] = None,
 ) -> LoudnessStats:
@@ -788,6 +901,7 @@ def measure_cleaned_loudness(
         info=info,
         profile=profile,
         preset=preset,
+        harmonic_plan=harmonic_plan,
         declip=False,
         include_declick=False,
         gain_db=None,
@@ -1034,12 +1148,52 @@ def collect_inputs(raw_inputs: Sequence[str]) -> List[Path]:
     return collected
 
 
+def quick_probe_medians(info: AudioInfo) -> Tuple[float, float]:
+    """Fast 12-second mid-file reference scan used when --noise-at skips the full-tape scan."""
+    sample_dur = min(12.0, info.duration)
+    sample_start = max(0.0, (info.duration - sample_dur) * 0.5)
+    hi_cut = min(15000, int(info.sample_rate * 0.44))
+    lo_cut = min(4500, max(2000, hi_cut - 2000))
+    fc = (
+        f"[0:a]highpass=f=32:p=2,asplit=2[af][at];"
+        f"[af]astats=measure_overall=RMS_level:measure_perchannel=none[of];"
+        f"[at]highpass=f={lo_cut}:p=2,lowpass=f={hi_cut}:p=2,"
+        f"astats=measure_overall=RMS_level:measure_perchannel=none[ot]"
+    )
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-ss", f"{sample_start:.3f}",
+        "-t", f"{sample_dur:.3f}",
+        "-i", str(info.path),
+        "-vn",
+        "-filter_complex", fc,
+        "-map", "[of]",
+        "-map", "[ot]",
+        "-f", "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    vals = sorted(
+        (
+            -120.0 if "-inf" in m else float(m)
+            for m in re.findall(r"RMS level dB:\s*([-\d.inf]+)", res.stderr)
+        ),
+        reverse=True,
+    )
+    if len(vals) >= 2 and vals[0] > -70.0:
+        return vals[0], vals[1]
+    return -17.5, -33.0
+
+
 def process_file(
     input_path: Path,
     output_path: Path,
     preset: StrengthPreset,
     normalize: bool,
     target_lufs: float,
+    restore_harmonics: bool,
     dehum_mode: str,
     declip: bool,
     bitrate_opt: str,
@@ -1069,6 +1223,7 @@ def process_file(
                 f"({format_timestamp(info.duration)})."
             )
         actual_ndur = min(noise_dur, max(0.3, info.duration - noise_at))
+        m_med, t_med = quick_probe_medians(info)
         profile = extract_window_noise_profile(
             info=info,
             start_sec=noise_at,
@@ -1076,9 +1231,18 @@ def process_file(
             preset=preset,
             dehum_mode=dehum_mode,
             source_desc=f"manual sample at {format_timestamp(noise_at)} ({actual_ndur:.2f}s)",
+            music_median_db=m_med,
+            treble_median_db=t_med,
         )
     else:
         profile = auto_profile_noise(info=info, preset=preset, dehum_mode=dehum_mode)
+
+    harmonic_plan = compute_harmonic_plan(
+        info=info,
+        profile=profile,
+        preset=preset,
+        restore_harmonics=restore_harmonics,
+    )
 
     hum_label = f"{profile.hum_hz} Hz notch (+harmonics)" if profile.hum_hz else "none detected"
     print(f"  Profile  : {profile.source_desc}")
@@ -1087,6 +1251,7 @@ def process_file(
         f"(gate {profile.effective_nf_db:.1f} dBFS, -{preset.noise_reduction_db:.0f} dB {preset.name}) "
         f"| hum: {hum_label}"
     )
+    print(f"  Harmonics: {harmonic_plan.reason}")
 
     # Determine clip window if --preview was requested
     clip_start: Optional[float] = None
@@ -1116,6 +1281,7 @@ def process_file(
             info=info,
             profile=profile,
             preset=preset,
+            harmonic_plan=harmonic_plan,
             clip_start=clip_start,
             clip_dur=clip_dur,
         )
@@ -1137,6 +1303,7 @@ def process_file(
         info=info,
         profile=profile,
         preset=preset,
+        harmonic_plan=harmonic_plan,
         declip=declip,
         include_declick=True,
         gain_db=gain_db,
@@ -1234,6 +1401,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable volume normalization and keep original loudness.",
     )
     parser.add_argument(
+        "--no-harmonics",
+        "--no-excite",
+        dest="no_harmonics",
+        action="store_true",
+        help="Disable adaptive post-denoise harmonic restoration.",
+    )
+    parser.add_argument(
         "--dehum",
         choices=("auto", "50", "60", "off"),
         default="auto",
@@ -1324,6 +1498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 preset=preset,
                 normalize=not args.no_normalize,
                 target_lufs=args.target_lufs,
+                restore_harmonics=not args.no_harmonics,
                 dehum_mode=args.dehum,
                 declip=args.declip,
                 bitrate_opt=args.bitrate,
