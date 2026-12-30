@@ -203,6 +203,19 @@ class HarmonicPlan:
     wet_hp_hz: int = 6000
 
 
+@dataclass(frozen=True)
+class PolishPlan:
+    enabled: bool
+    multiband_enabled: bool
+    glue_enabled: bool
+    side_air_shelf_db: float
+    lo_thresh: float
+    mid_thresh: float
+    hi_thresh: float
+    glue_thresh: float
+    summary: str
+
+
 @dataclass
 class LoudnessStats:
     integrated_lufs: float
@@ -1264,6 +1277,64 @@ def compute_harmonic_plan(
     )
 
 
+def compute_polish_plan(
+    info: AudioInfo,
+    profile: NoiseProfile,
+    ts_profile: TonalStereoProfile,
+    enable_polish: bool,
+) -> PolishPlan:
+    """
+    Ableton-style final mastering polish:
+      1. Gentle 3-band Linkwitz-Riley (160 Hz / 2800 Hz, 4th-order f64) dynamics
+         scaled to the tape's median loudness so wobbly bass and harsh peaks are
+         controlled transparently.
+      2. Subtle SSL-style parallel bus glue (2:1, slow 22 ms attack, 140 ms release,
+         60% mix) so kicks and snares snap through cleanly.
+      3. High-band M/S Side air shelf (+1.5 dB >4.2 kHz) only on true-stereo tapes
+         with healthy treble SNR (>= 18 dB) so tape hiss is never widened.
+    """
+    if not enable_polish:
+        return PolishPlan(False, False, False, 0.0, 0.1, 0.1, 0.05, 0.14, "disabled (--no-polish)")
+
+    def db_to_lin(db: float) -> float:
+        return max(0.002, min(0.95, 10.0 ** (db / 20.0)))
+
+    # Scale thresholds relative to the tape's median program level (typically -16..-12 dBFS)
+    m_ref = max(-32.0, min(-8.0, profile.music_median_db))
+    lo_thresh = db_to_lin(m_ref - 4.0)
+    mid_thresh = db_to_lin(m_ref - 5.0)
+    hi_thresh = db_to_lin(m_ref - 11.5)
+    glue_thresh = db_to_lin(m_ref - 2.0)
+
+    treble_snr_db = profile.treble_median_db - profile.effective_nf_db
+    side_air_db = 0.0
+    parts = ["3-band dynamics (160/2800Hz)", "SSL glue (2:1, 22ms atk)"]
+    if (
+        info.channels >= 2
+        and not ts_profile.is_dual_mono
+        and info.sample_rate >= 24000
+        and treble_snr_db >= 18.0
+    ):
+        side_air_db = 1.5
+        parts.append("M/S air +1.5dB >4.2kHz")
+    elif ts_profile.is_dual_mono or info.channels < 2:
+        parts.append("M/S air skipped (mono)")
+    else:
+        parts.append(f"M/S air skipped (treble SNR {treble_snr_db:.1f} dB)")
+
+    return PolishPlan(
+        enabled=True,
+        multiband_enabled=True,
+        glue_enabled=True,
+        side_air_shelf_db=side_air_db,
+        lo_thresh=lo_thresh,
+        mid_thresh=mid_thresh,
+        hi_thresh=hi_thresh,
+        glue_thresh=glue_thresh,
+        summary=" | ".join(parts),
+    )
+
+
 def build_cleaning_filtergraph(
     info: AudioInfo,
     profile: NoiseProfile,
@@ -1271,6 +1342,7 @@ def build_cleaning_filtergraph(
     stereo_plan: Optional[StereoPlan] = None,
     tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
+    polish_plan: Optional[PolishPlan] = None,
     declip: bool = False,
     include_declick: bool = True,
     gain_db: Optional[float] = None,
@@ -1343,14 +1415,23 @@ def build_cleaning_filtergraph(
 
     post_filters: List[str] = []
 
-    # 10. Elliptical M/S mono sub-bass crossover (<90 Hz): high-passes ONLY the Side channel
-    #     in f64 precision, leaving centered Mid bass 100% bit-exact with zero crossover ripple
-    if stereo_plan is not None and stereo_plan.mono_sub_enabled and info.channels >= 2:
-        post_filters.extend([
-            "stereotools=mode=lr>ms",
-            "highpass=f=90:t=q:w=0.707:p=2:c=FR:r=f64",
-            "stereotools=mode=ms>lr",
-        ])
+    # 10. Elliptical M/S mono sub-bass (<90 Hz) + optional high-band M/S air shelf (>4.2 kHz)
+    mono_sub = stereo_plan is not None and stereo_plan.mono_sub_enabled and info.channels >= 2
+    side_air = (
+        polish_plan is not None
+        and polish_plan.enabled
+        and polish_plan.side_air_shelf_db > 0.0
+        and info.channels >= 2
+    )
+    if mono_sub or side_air:
+        post_filters.append("stereotools=mode=lr>ms")
+        if mono_sub:
+            post_filters.append("highpass=f=90:t=q:w=0.707:p=2:c=FR:r=f64")
+        if side_air and polish_plan is not None:
+            post_filters.append(
+                f"highshelf=f=4200:t=q:w=0.65:g={polish_plan.side_air_shelf_db:.2f}:c=FR:r=f64"
+            )
+        post_filters.append("stereotools=mode=ms>lr")
 
     # 11. Optional ultrasonic static/aliasing fizz rolloff (heavy preset only)
     if preset.lowpass_hz is not None:
@@ -1369,6 +1450,7 @@ def build_cleaning_filtergraph(
 
     # 9. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz or 4.2-16.5 kHz
     #    overtones from surviving mid/upper-mid fundamentals only when signal exceeds the gate)
+    chain = ",".join(pre_filters)
     if harmonic_plan is not None and harmonic_plan.enabled:
         ceil_hz = max(10000, min(16500, int(info.sample_rate * 0.44)))
         sc_lo = min(harmonic_plan.sc_low_hz, ceil_hz - 3000)
@@ -1376,9 +1458,8 @@ def build_cleaning_filtergraph(
         ex_freq = max(2000, min(harmonic_plan.exciter_freq_hz, sc_hi - 500))
         wet_hp = min(harmonic_plan.wet_hp_hz, ceil_hz - 2000)
         gate_lin = max(0.0002, min(0.5, 10.0 ** (harmonic_plan.gate_db / 20.0)))
-        pre_chain = ",".join(pre_filters)
-        exciter_block = (
-            f"{pre_chain},asplit=2[dry][sc];"
+        chain = (
+            f"{chain},asplit=2[dry][sc];"
             f"[sc]highpass=f={sc_lo}:p=2,lowpass=f={sc_hi}:p=2,"
             f"agate=threshold={gate_lin:.6f}:ratio=8:range=0:attack=1.5:release=60,"
             f"aexciter=freq={ex_freq}:ceil={ceil_hz}:drive=7.5:blend=-1:amount=2.5:listen=1,"
@@ -1386,11 +1467,28 @@ def build_cleaning_filtergraph(
             f"volume={harmonic_plan.wet_gain_db:.2f}dB[wet];"
             f"[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
         )
-        if post_filters:
-            return f"{exciter_block},{','.join(post_filters)}"
-        return exciter_block
 
-    return ",".join(pre_filters + post_filters)
+    # 9b. Ableton-style 3-band Linkwitz-Riley dynamics + SSL parallel bus glue compression
+    if polish_plan is not None and polish_plan.enabled and polish_plan.multiband_enabled:
+        chain = (
+            f"{chain},acrossover=split=160 2800:order=4th:precision=double[mb_lo][mb_mid][mb_hi];"
+            f"[mb_lo]acompressor=mode=downward:detection=rms:link=maximum:"
+            f"threshold={polish_plan.lo_thresh:.5f}:ratio=1.6:attack=28:release=140:knee=4.0:mix=0.75[mb_lo_c];"
+            f"[mb_mid]acompressor=mode=downward:detection=rms:link=maximum:"
+            f"threshold={polish_plan.mid_thresh:.5f}:ratio=1.4:attack=20:release=160:knee=4.0:mix=0.65[mb_mid_c];"
+            f"[mb_hi]acompressor=mode=downward:detection=rms:link=maximum:"
+            f"threshold={polish_plan.hi_thresh:.5f}:ratio=1.6:attack=10:release=90:knee=3.5:mix=0.65[mb_hi_c];"
+            f"[mb_lo_c][mb_mid_c][mb_hi_c]amix=inputs=3:normalize=0"
+        )
+    if polish_plan is not None and polish_plan.enabled and polish_plan.glue_enabled:
+        chain = (
+            f"{chain},acompressor=mode=downward:detection=rms:link=maximum:"
+            f"threshold={polish_plan.glue_thresh:.5f}:ratio=2.0:attack=22:release=140:knee=3.5:mix=0.60"
+        )
+
+    if post_filters:
+        return f"{chain},{','.join(post_filters)}"
+    return chain
 
 
 def measure_cleaned_loudness(
@@ -1400,6 +1498,7 @@ def measure_cleaned_loudness(
     stereo_plan: Optional[StereoPlan] = None,
     tone_plan: Optional[TonePlan] = None,
     harmonic_plan: Optional[HarmonicPlan] = None,
+    polish_plan: Optional[PolishPlan] = None,
     clip_start: Optional[float] = None,
     clip_dur: Optional[float] = None,
 ) -> LoudnessStats:
@@ -1414,6 +1513,7 @@ def measure_cleaned_loudness(
         stereo_plan=stereo_plan,
         tone_plan=tone_plan,
         harmonic_plan=harmonic_plan,
+        polish_plan=polish_plan,
         declip=False,
         include_declick=False,
         gain_db=None,
@@ -1852,6 +1952,7 @@ def process_file(
     enable_eq: bool,
     enable_stereo_fix: bool,
     restore_harmonics: bool,
+    enable_polish: bool,
     dehum_mode: str,
     declip_mode: str,
     bitrate_opt: str,
@@ -1919,6 +2020,12 @@ def process_file(
         tone_plan=tone_plan,
         ts_profile=ts_profile,
     )
+    polish_plan = compute_polish_plan(
+        info=info,
+        profile=profile,
+        ts_profile=ts_profile,
+        enable_polish=enable_polish,
+    )
 
     hum_label = f"{profile.hum_hz} Hz notch" if profile.hum_hz else "none"
     detail_lines = [
@@ -1931,6 +2038,7 @@ def process_file(
         f"  Stereo   : {stereo_plan.summary}",
         f"  Tone EQ  : {tone_plan.summary}",
         f"  Harmonics: {harmonic_plan.reason}",
+        f"  Polish   : {polish_plan.summary}",
     ]
 
     # Determine clip window if --preview was requested
@@ -1964,6 +2072,7 @@ def process_file(
             stereo_plan=stereo_plan,
             tone_plan=tone_plan,
             harmonic_plan=harmonic_plan,
+            polish_plan=polish_plan,
             clip_start=clip_start,
             clip_dur=clip_dur,
         )
@@ -1994,6 +2103,7 @@ def process_file(
         stereo_plan=stereo_plan,
         tone_plan=tone_plan,
         harmonic_plan=harmonic_plan,
+        polish_plan=polish_plan,
         declip=declip_plan.enabled,
         include_declick=True,
         gain_db=gain_db,
@@ -2123,6 +2233,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_harmonics",
         action="store_true",
         help="Disable adaptive post-denoise harmonic restoration.",
+    )
+    parser.add_argument(
+        "--no-polish",
+        action="store_true",
+        help="Disable 3-band dynamics, SSL-style bus glue compression, and M/S air widening.",
     )
     parser.add_argument(
         "--dehum",
@@ -2277,6 +2392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     enable_eq=not args.no_eq,
                     enable_stereo_fix=not args.no_stereo_fix,
                     restore_harmonics=not args.no_harmonics,
+                    enable_polish=not args.no_polish,
                     dehum_mode=args.dehum,
                     declip_mode=declip_mode,
                     bitrate_opt=args.bitrate,
@@ -2312,6 +2428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     enable_eq=not args.no_eq,
                     enable_stereo_fix=not args.no_stereo_fix,
                     restore_harmonics=not args.no_harmonics,
+                    enable_polish=not args.no_polish,
                     dehum_mode=args.dehum,
                     declip_mode=declip_mode,
                     bitrate_opt=args.bitrate,
