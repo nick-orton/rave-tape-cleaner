@@ -828,8 +828,110 @@ def choose_encoding_args(info: AudioInfo, bitrate_opt: str) -> Tuple[List[str], 
     return ["-c:a", "libmp3lame", "-b:a", opt], f"{opt} CBR"
 
 
+# 90s rave neon gradient (electric cyan -> purple -> hot magenta -> acid yellow -> lime)
+_RAVE_GRADIENT_RGB: Tuple[Tuple[int, int, int], ...] = (
+    (0, 245, 255),
+    (102, 126, 255),
+    (191, 64, 255),
+    (255, 46, 178),
+    (255, 196, 0),
+    (57, 255, 20),
+)
+_SPINNER_FRAMES: Tuple[str, ...] = (
+    "▂▃▅▆█",
+    "▃▅▆█▆",
+    "▅▆█▆▃",
+    "▆█▆▃▂",
+    "█▆▃▂▃",
+    "▆▃▂▃▅",
+    "▃▂▃▅▆",
+    "▂▃▅▆█",
+)
+_PARTIAL_BLOCKS: Tuple[str, ...] = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+
+
+def _gradient_rgb(pos: float, phase: float = 0.0) -> Tuple[int, int, int]:
+    """Interpolate a smooth RGB color along the rave neon gradient."""
+    palette = _RAVE_GRADIENT_RGB
+    n = len(palette)
+    t = ((pos + phase) % 1.0) * n
+    i0 = int(t) % n
+    i1 = (i0 + 1) % n
+    frac = t - int(t)
+    r = int(round(palette[i0][0] + (palette[i1][0] - palette[i0][0]) * frac))
+    g = int(round(palette[i0][1] + (palette[i1][1] - palette[i0][1]) * frac))
+    b = int(round(palette[i0][2] + (palette[i1][2] - palette[i0][2]) * frac))
+    return r, g, b
+
+
+def _colorize(text: str, rgb: Tuple[int, int, int], bold: bool = False) -> str:
+    prefix = "\033[1;" if bold else "\033["
+    return f"{prefix}38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}\033[0m"
+
+
+def render_progress_bar(
+    pct: float,
+    cur_sec: float,
+    total_dur: float,
+    label: str,
+    speed_str: str = "",
+    frame: int = 0,
+    width: int = 28,
+    use_color: bool = True,
+) -> str:
+    """Render a colorful, animated rave-themed terminal progress bar."""
+    pct = max(0.0, min(100.0, pct))
+    done = pct >= 100.0
+    exact_fill = (pct / 100.0) * width
+    full_cells = int(exact_fill)
+    rem_eighths = int(round((exact_fill - full_cells) * 8))
+    if rem_eighths == 8:
+        full_cells = min(width, full_cells + 1)
+        rem_eighths = 0
+    empty_cells = max(0, width - full_cells - (1 if rem_eighths > 0 and full_cells < width else 0))
+
+    spd = f" ({speed_str})" if speed_str and speed_str != "N/A" else ""
+    time_text = f"{format_timestamp(cur_sec)} / {format_timestamp(total_dur)}"
+
+    if not use_color:
+        partial = _PARTIAL_BLOCKS[rem_eighths] if rem_eighths > 0 and full_cells < width else ""
+        bar = "█" * full_cells + partial + "·" * empty_cells
+        icon = "✓" if done else _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
+        suffix = " CLEAN!" if done else spd
+        return f"  {icon} {label}: {pct:5.1f}% [{bar}] {time_text}{suffix}"
+
+    phase = 0.0 if done else (frame * 0.06) % 1.0
+    bar_parts: List[str] = []
+    for i in range(full_cells):
+        rgb = _gradient_rgb(i / max(1, width - 1), phase=phase)
+        bar_parts.append(_colorize("█", rgb))
+    if rem_eighths > 0 and full_cells < width:
+        rgb = _gradient_rgb(full_cells / max(1, width - 1), phase=phase)
+        bar_parts.append(_colorize(_PARTIAL_BLOCKS[rem_eighths], rgb))
+    if empty_cells > 0:
+        bar_parts.append("\033[38;5;238m" + "·" * empty_cells + "\033[0m")
+
+    bar = "".join(bar_parts)
+    if done:
+        icon = _colorize("✦", (57, 255, 20), bold=True)
+        pct_text = _colorize(f"{100.0:5.1f}%", (57, 255, 20), bold=True)
+        badge = _colorize(" FRESH & CLEAN!", (57, 255, 20), bold=True)
+        return f"  {icon} {label}: {pct_text} ▐{bar}▌ {time_text}{badge}"
+
+    eq_raw = _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
+    eq_colored = "".join(
+        _colorize(ch, _gradient_rgb(idx / max(1, len(eq_raw) - 1), phase=phase), bold=True)
+        for idx, ch in enumerate(eq_raw)
+    )
+    pct_rgb = _gradient_rgb(pct / 100.0, phase=phase)
+    pct_text = _colorize(f"{pct:5.1f}%", pct_rgb, bold=True)
+    spd_text = _colorize(spd, (0, 245, 255)) if spd else ""
+    return f"  {eq_colored} {label}: {pct_text} ▐{bar}▌ {time_text}{spd_text}"
+
+
 def run_ffmpeg_with_progress(cmd: List[str], total_dur: float, label: str) -> None:
     is_tty = sys.stdout.isatty()
+    use_color = is_tty and ("NO_COLOR" not in os.environ)
     full_cmd = cmd[:1] + ["-nostats", "-progress", "pipe:1"] + cmd[1:]
     proc = subprocess.Popen(
         full_cmd,
@@ -841,6 +943,7 @@ def run_ffmpeg_with_progress(cmd: List[str], total_dur: float, label: str) -> No
 
     cur_sec = 0.0
     speed_str = ""
+    frame = 0
     assert proc.stdout is not None
     for raw_line in proc.stdout:
         line = raw_line.strip()
@@ -852,23 +955,31 @@ def run_ffmpeg_with_progress(cmd: List[str], total_dur: float, label: str) -> No
             speed_str = line.split("=", 1)[1].strip()
         elif line.startswith("progress=") and is_tty and total_dur > 0:
             pct = min(100.0, (cur_sec / total_dur) * 100.0)
-            filled = int(round(pct / 4.0))
-            bar = "#" * filled + "-" * (25 - filled)
-            spd = f" ({speed_str})" if speed_str and speed_str != "N/A" else ""
-            sys.stdout.write(
-                f"\r  {label}: {pct:5.1f}% [{bar}] "
-                f"{format_timestamp(cur_sec)} / {format_timestamp(total_dur)}{spd}   "
+            rendered = render_progress_bar(
+                pct=pct,
+                cur_sec=cur_sec,
+                total_dur=total_dur,
+                label=label,
+                speed_str=speed_str,
+                frame=frame,
+                use_color=use_color,
             )
+            frame += 1
+            sys.stdout.write(f"\r\033[2K{rendered}")
             sys.stdout.flush()
 
     stderr_text = proc.stderr.read() if proc.stderr else ""
     ret = proc.wait()
     if is_tty and total_dur > 0:
-        bar = "#" * 25
-        sys.stdout.write(
-            f"\r  {label}: 100.0% [{bar}] "
-            f"{format_timestamp(total_dur)} / {format_timestamp(total_dur)}          \n"
+        rendered = render_progress_bar(
+            pct=100.0,
+            cur_sec=total_dur,
+            total_dur=total_dur,
+            label=label,
+            frame=frame,
+            use_color=use_color,
         )
+        sys.stdout.write(f"\r\033[2K{rendered}\n")
         sys.stdout.flush()
     if ret != 0:
         raise RuntimeError(f"FFmpeg failed (exit {ret}):\n{stderr_text.strip()}")
