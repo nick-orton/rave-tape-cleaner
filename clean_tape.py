@@ -31,6 +31,7 @@ tape and digitized to MP3:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import dataclass
 import json
 import math
@@ -42,7 +43,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Sequence, Tuple
+import threading
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
 # Balanced cassette hiss 15-band relative shape:
@@ -195,6 +197,10 @@ class HarmonicPlan:
     wet_gain_db: float
     gate_db: float
     reason: str
+    sc_low_hz: int = 2500
+    sc_high_hz: int = 7800
+    exciter_freq_hz: int = 3000
+    wet_hp_hz: int = 6000
 
 
 @dataclass
@@ -506,10 +512,12 @@ def analyze_candidate_hiss(path: Path, start_sec: float, dur_sec: float) -> Tupl
 def build_hum_filter(hum_hz: Optional[int]) -> str:
     if hum_hz not in (50, 60):
         return ""
+    # Tight 0.75 Hz double-precision (f64) surgical notches so neighboring 56-64 Hz
+    # techno/jungle kick fundamentals lose <1 dB while mains hum drops -18 dB.
     return (
-        f"equalizer=f={hum_hz}:t=h:w=1.8:g=-20,"
-        f"equalizer=f={hum_hz * 2}:t=h:w=2.2:g=-14,"
-        f"equalizer=f={hum_hz * 3}:t=h:w=2.6:g=-12"
+        f"equalizer=f={hum_hz}:t=h:w=0.75:g=-18:r=f64,"
+        f"equalizer=f={hum_hz * 2}:t=h:w=1.0:g=-13:r=f64,"
+        f"equalizer=f={hum_hz * 3}:t=h:w=1.2:g=-11:r=f64"
     )
 
 
@@ -1152,7 +1160,7 @@ def compute_tone_plan(
                     ToneBandSpec("equalizer", 5600.0, 1.00, g_brill, f"harsh {g_brill:+.1f}dB @5.6kHz")
                 )
         elif ts_profile.rel_brill_db < -9.8:
-            g_brill = min(3.5, 0.58 * (-9.8 - ts_profile.rel_brill_db))
+            g_brill = min(4.5, 0.58 * (-9.8 - ts_profile.rel_brill_db))
             if g_brill >= 0.5:
                 bands.append(
                     ToneBandSpec("highshelf", 4800.0, 0.65, g_brill, f"treble {g_brill:+.1f}dB >4.8kHz")
@@ -1172,11 +1180,15 @@ def compute_harmonic_plan(
     preset: StrengthPreset,
     restore_harmonics: bool,
     tone_plan: Optional[TonePlan] = None,
+    ts_profile: Optional[TonalStereoProfile] = None,
 ) -> HarmonicPlan:
     """
-    Adaptively scale post-denoise harmonic restoration (6-16.5 kHz) based on:
+    Adaptively scale post-denoise harmonic restoration based on:
       1. Denoiser intrusion into the treble band (treble_median_db - effective_nf_db).
-      2. Cassette high-frequency dullness vs. Dolby-B treble hype (treble_median_db - music_median_db).
+      2. Cassette high-frequency dullness vs. Dolby-B treble hype.
+      3. Two-tier crossover: standard (6-16.5 kHz air) vs. dark-ferric tier (4.2-16.5 kHz
+         when 4.5-9 kHz brilliance is <-12.5 dB below mids so rolloff starting at 2-3 kHz
+         is regenerated from surviving 1.8-6.8 kHz fundamentals).
     """
     if not restore_harmonics:
         return HarmonicPlan(False, 0.0, -60.0, -50.0, "disabled (--no-harmonics)")
@@ -1201,8 +1213,15 @@ def compute_harmonic_plan(
     intrusion = max(0.0, min(1.0, (26.0 - treble_snr_db) / 20.0))
     nr_scale = max(0.70, min(1.25, preset.noise_reduction_db / 13.0))
 
-    # 2. Gentle recovery for oxide-worn / azimuth-dulled tapes even with moderate hiss
-    dullness = max(0.0, min(0.45, (-18.5 - treble_tilt_db) / 8.0))
+    # 2. Recovery for oxide-worn / dark ferric tapes (checking both overall treble tilt and 4.5-9 kHz brilliance)
+    dullness_tilt = max(0.0, min(0.45, (-18.5 - treble_tilt_db) / 8.0))
+    dark_ferric = ts_profile is not None and ts_profile.rel_brill_db < -12.5
+    dullness_brill = (
+        max(0.0, min(0.75, (-12.0 - ts_profile.rel_brill_db) / 8.5))
+        if ts_profile is not None
+        else 0.0
+    )
+    dullness = max(dullness_tilt, dullness_brill)
 
     strength = brightness_guard * max(0.0, min(1.0, intrusion * nr_scale + dullness))
     if strength < 0.06:
@@ -1214,9 +1233,16 @@ def compute_harmonic_plan(
             f"bypassed (treble SNR {treble_snr_db:.1f} dB — original harmonics intact)",
         )
 
+    if dark_ferric:
+        sc_low_hz, sc_high_hz, exciter_freq_hz, wet_hp_hz = 1800, 6800, 2200, 4200
+        band_desc = "4.2-16.5 kHz dark-ferric overtones"
+    else:
+        sc_low_hz, sc_high_hz, exciter_freq_hz, wet_hp_hz = 2500, 7800, 3000, 6000
+        band_desc = "6-16.5 kHz overtones"
+
     wet_gain_db = -16.5 + 10.5 * strength
     lift_offset = 0.6 * tone_plan.pre_exciter_treble_lift_db if tone_plan is not None else 0.0
-    eff_treb_med = profile.treble_median_db + lift_offset
+    eff_treb_med = profile.treble_median_db + lift_offset + (2.0 if dark_ferric else 0.0)
     gate_ceiling = min(-18.0, eff_treb_med - 3.0)
     gate_db = min(
         gate_ceiling,
@@ -1229,8 +1255,12 @@ def compute_harmonic_plan(
         gate_db=gate_db,
         reason=(
             f"active ({strength * 100.0:.0f}% adaptive blend, "
-            f"gated @ {gate_db:.1f} dBFS -> 6-16.5 kHz overtones)"
+            f"gated @ {gate_db:.1f} dBFS -> {band_desc})"
         ),
+        sc_low_hz=sc_low_hz,
+        sc_high_hz=sc_high_hz,
+        exciter_freq_hz=exciter_freq_hz,
+        wet_hp_hz=wet_hp_hz,
     )
 
 
@@ -1337,19 +1367,21 @@ def build_cleaning_filtergraph(
             f"alimiter=limit={limit_linear:.6f}:attack=5:release=50:level=false:latency=true"
         )
 
-    # 9. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz overtones from
-    #    surviving 2.5-7.8 kHz fundamentals only when signal exceeds the noise gate)
+    # 9. Noise-gated parallel harmonic restoration (synthesizes 6-16.5 kHz or 4.2-16.5 kHz
+    #    overtones from surviving mid/upper-mid fundamentals only when signal exceeds the gate)
     if harmonic_plan is not None and harmonic_plan.enabled:
         ceil_hz = max(10000, min(16500, int(info.sample_rate * 0.44)))
-        sc_hi = min(7800, ceil_hz - 1500)
-        wet_hp = min(6000, ceil_hz - 2000)
+        sc_lo = min(harmonic_plan.sc_low_hz, ceil_hz - 3000)
+        sc_hi = min(harmonic_plan.sc_high_hz, ceil_hz - 1500)
+        ex_freq = max(2000, min(harmonic_plan.exciter_freq_hz, sc_hi - 500))
+        wet_hp = min(harmonic_plan.wet_hp_hz, ceil_hz - 2000)
         gate_lin = max(0.0002, min(0.5, 10.0 ** (harmonic_plan.gate_db / 20.0)))
         pre_chain = ",".join(pre_filters)
         exciter_block = (
             f"{pre_chain},asplit=2[dry][sc];"
-            f"[sc]highpass=f=2500:p=2,lowpass=f={sc_hi}:p=2,"
+            f"[sc]highpass=f={sc_lo}:p=2,lowpass=f={sc_hi}:p=2,"
             f"agate=threshold={gate_lin:.6f}:ratio=8:range=0:attack=1.5:release=60,"
-            f"aexciter=freq=3000:ceil={ceil_hz}:drive=7.5:blend=-1:amount=2.5:listen=1,"
+            f"aexciter=freq={ex_freq}:ceil={ceil_hz}:drive=7.5:blend=-1:amount=2.5:listen=1,"
             f"highpass=f={wet_hp}:p=2,lowpass=f={ceil_hz}:p=2,"
             f"volume={harmonic_plan.wet_gain_db:.2f}dB[wet];"
             f"[dry][wet]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
@@ -1523,8 +1555,140 @@ def render_progress_bar(
     return f"  {eq_colored} {label}: {pct_text} ▐{bar}▌ {time_text}{spd_text}"
 
 
-def run_ffmpeg_with_progress(cmd: List[str], total_dur: float, label: str) -> None:
-    is_tty = sys.stdout.isatty()
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: Set[subprocess.Popen[str]] = set()
+
+
+def _register_proc(proc: subprocess.Popen[str]) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
+
+def _unregister_proc(proc: subprocess.Popen[str]) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.discard(proc)
+
+
+def _terminate_active_procs() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+class BatchProgressCoordinator:
+    """Thread-safe output & single-line neon rave progress bar for parallel batch runs."""
+
+    def __init__(self, total_files: int, workers: int) -> None:
+        self.total_files = total_files
+        self.workers = workers
+        self.lock = threading.Lock()
+        self.is_tty = sys.stdout.isatty()
+        self.use_color = self.is_tty and ("NO_COLOR" not in os.environ)
+        self.completed = 0
+        self.active: Dict[int, Tuple[str, float]] = {}
+        self.frame = 0
+
+    def _draw_locked(self) -> None:
+        if not self.is_tty or self.total_files <= 0:
+            return
+        in_flight = sum(pct / 100.0 for (_, pct) in self.active.values())
+        overall_pct = min(100.0, ((self.completed + in_flight) / self.total_files) * 100.0)
+        cols = shutil.get_terminal_size((100, 24)).columns
+
+        phase = (self.frame * 0.06) % 1.0
+        self.frame += 1
+        active_items = [
+            f"{name[:16]} {pct:3.0f}%"
+            for (_, (name, pct)) in sorted(self.active.items())
+        ]
+        tail = " · ".join(active_items[:4])
+        count_tag = f"[{self.completed}/{self.total_files}]"
+
+        width = 18
+        exact_fill = (overall_pct / 100.0) * width
+        full_cells = int(exact_fill)
+        rem_eighths = int(round((exact_fill - full_cells) * 8))
+        if rem_eighths == 8:
+            full_cells = min(width, full_cells + 1)
+            rem_eighths = 0
+        empty_cells = max(0, width - full_cells - (1 if rem_eighths > 0 and full_cells < width else 0))
+
+        # Truncate tail cleanly so the single status line never wraps across terminal columns
+        max_tail = max(0, cols - 48 - len(count_tag))
+        if len(tail) > max_tail:
+            tail = (tail[: max(0, max_tail - 1)] + "…") if max_tail > 1 else ""
+
+        if not self.use_color:
+            partial = _PARTIAL_BLOCKS[rem_eighths] if rem_eighths > 0 and full_cells < width else ""
+            bar = "█" * full_cells + partial + "·" * empty_cells
+            eq = _SPINNER_FRAMES[self.frame % len(_SPINNER_FRAMES)]
+            line = f"  {eq} Batch {count_tag} {overall_pct:5.1f}% [{bar}] {tail}"
+        else:
+            bar_parts: List[str] = []
+            for i in range(full_cells):
+                bar_parts.append(_colorize("█", _gradient_rgb(i / max(1, width - 1), phase=phase)))
+            if rem_eighths > 0 and full_cells < width:
+                bar_parts.append(
+                    _colorize(_PARTIAL_BLOCKS[rem_eighths], _gradient_rgb(full_cells / max(1, width - 1), phase=phase))
+                )
+            if empty_cells > 0:
+                bar_parts.append("\033[38;5;238m" + "·" * empty_cells + "\033[0m")
+            bar = "".join(bar_parts)
+            eq_raw = _SPINNER_FRAMES[self.frame % len(_SPINNER_FRAMES)]
+            eq = "".join(
+                _colorize(ch, _gradient_rgb(i / max(1, len(eq_raw) - 1), phase=phase), bold=True)
+                for i, ch in enumerate(eq_raw)
+            )
+            pct_text = _colorize(f"{overall_pct:5.1f}%", _gradient_rgb(overall_pct / 100.0, phase=phase), bold=True)
+            tail_col = _colorize(tail, (0, 245, 255)) if tail else ""
+            line = f"  {eq} Batch {count_tag} {pct_text} ▐{bar}▌ {tail_col}"
+
+        sys.stdout.write(f"\r\033[2K{line}")
+        sys.stdout.flush()
+
+    def emit_lines(self, lines: Sequence[str], err: bool = False) -> None:
+        stream = sys.stderr if err else sys.stdout
+        with self.lock:
+            if self.is_tty:
+                sys.stdout.write("\r\033[2K")
+                sys.stdout.flush()
+            for ln in lines:
+                stream.write(ln + "\n")
+            stream.flush()
+            if self.is_tty and self.completed < self.total_files:
+                self._draw_locked()
+
+    def update_worker(self, job_idx: int, short_name: str, pct: float) -> None:
+        with self.lock:
+            self.active[job_idx] = (short_name, max(0.0, min(100.0, pct)))
+            self._draw_locked()
+
+    def finish_worker(self, job_idx: int, lines: Sequence[str], err: bool = False) -> None:
+        stream = sys.stderr if err else sys.stdout
+        with self.lock:
+            self.active.pop(job_idx, None)
+            self.completed += 1
+            if self.is_tty:
+                sys.stdout.write("\r\033[2K")
+                sys.stdout.flush()
+            for ln in lines:
+                stream.write(ln + "\n")
+            stream.flush()
+            if self.is_tty and self.completed < self.total_files:
+                self._draw_locked()
+
+
+def run_ffmpeg_with_progress(
+    cmd: List[str],
+    total_dur: float,
+    label: str,
+    progress_cb: Optional[Callable[[float], None]] = None,
+) -> None:
+    is_tty = sys.stdout.isatty() and (progress_cb is None)
     use_color = is_tty and ("NO_COLOR" not in os.environ)
     full_cmd = cmd[:1] + ["-nostats", "-progress", "pipe:1"] + cmd[1:]
     proc = subprocess.Popen(
@@ -1534,36 +1698,44 @@ def run_ffmpeg_with_progress(cmd: List[str], total_dur: float, label: str) -> No
         text=True,
         bufsize=1,
     )
+    _register_proc(proc)
 
-    cur_sec = 0.0
-    speed_str = ""
-    frame = 0
-    assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        line = raw_line.strip()
-        if line.startswith("out_time_us="):
-            val = line.split("=", 1)[1]
-            if val.lstrip("-").isdigit():
-                cur_sec = max(0.0, int(val) / 1_000_000.0)
-        elif line.startswith("speed="):
-            speed_str = line.split("=", 1)[1].strip()
-        elif line.startswith("progress=") and is_tty and total_dur > 0:
-            pct = min(100.0, (cur_sec / total_dur) * 100.0)
-            rendered = render_progress_bar(
-                pct=pct,
-                cur_sec=cur_sec,
-                total_dur=total_dur,
-                label=label,
-                speed_str=speed_str,
-                frame=frame,
-                use_color=use_color,
-            )
-            frame += 1
-            sys.stdout.write(f"\r\033[2K{rendered}")
-            sys.stdout.flush()
+    try:
+        cur_sec = 0.0
+        speed_str = ""
+        frame = 0
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line.startswith("out_time_us="):
+                val = line.split("=", 1)[1]
+                if val.lstrip("-").isdigit():
+                    cur_sec = max(0.0, int(val) / 1_000_000.0)
+            elif line.startswith("speed="):
+                speed_str = line.split("=", 1)[1].strip()
+            elif line.startswith("progress=") and total_dur > 0:
+                pct = min(100.0, (cur_sec / total_dur) * 100.0)
+                if progress_cb is not None:
+                    progress_cb(pct)
+                elif is_tty:
+                    rendered = render_progress_bar(
+                        pct=pct,
+                        cur_sec=cur_sec,
+                        total_dur=total_dur,
+                        label=label,
+                        speed_str=speed_str,
+                        frame=frame,
+                        use_color=use_color,
+                    )
+                    frame += 1
+                    sys.stdout.write(f"\r\033[2K{rendered}")
+                    sys.stdout.flush()
 
-    stderr_text = proc.stderr.read() if proc.stderr else ""
-    ret = proc.wait()
+        stderr_text = proc.stderr.read() if proc.stderr else ""
+        ret = proc.wait()
+    finally:
+        _unregister_proc(proc)
+
     if is_tty and total_dur > 0:
         rendered = render_progress_bar(
             pct=100.0,
@@ -1688,6 +1860,9 @@ def process_file(
     preview_start: Optional[float],
     preview_dur: float,
     yolo: bool = False,
+    batch_coord: Optional[BatchProgressCoordinator] = None,
+    job_idx: int = 1,
+    total_jobs: int = 1,
 ) -> None:
     info = probe_audio(input_path)
     if info.duration <= 0.1:
@@ -1696,11 +1871,19 @@ def process_file(
     if not yolo and input_path.resolve() == output_path.resolve():
         raise RuntimeError("Output file path cannot be identical to input file path (use --yolo to overwrite in place).")
 
-    print(f"\n=== Cleaning: {input_path.name} ===")
-    print(
-        f"  Source   : {format_timestamp(info.duration)} | {info.sample_rate} Hz | "
-        f"{info.channels} ch | {info.bit_rate_kbps or '?'} kbps"
-    )
+    idx_prefix = f"[{job_idx}/{total_jobs}] " if total_jobs > 1 else ""
+    log_lines: List[str] = [
+        f"\n=== {idx_prefix}Cleaning: {input_path.name} ===",
+        (
+            f"  Source   : {format_timestamp(info.duration)} | {info.sample_rate} Hz | "
+            f"{info.channels} ch | {info.bit_rate_kbps or '?'} kbps"
+        ),
+    ]
+    if batch_coord is None:
+        for ln in log_lines:
+            print(ln)
+    else:
+        batch_coord.update_worker(job_idx, input_path.stem, 0.0)
 
     # Step 1: Noise, hum, tonal EQ, stereo skew/azimuth, and clipping analysis
     if noise_at is not None:
@@ -1734,18 +1917,21 @@ def process_file(
         preset=preset,
         restore_harmonics=restore_harmonics,
         tone_plan=tone_plan,
+        ts_profile=ts_profile,
     )
 
     hum_label = f"{profile.hum_hz} Hz notch" if profile.hum_hz else "none"
-    print(f"  Profile  : {profile.source_desc}")
-    print(
-        f"  Static   : floor {profile.measured_hiss_rms_db:.1f} dBFS "
-        f"(gate {profile.effective_nf_db:.1f} dBFS, -{preset.noise_reduction_db:.0f} dB {preset.name}) "
-        f"| hum: {hum_label} | declip: {declip_plan.reason}"
-    )
-    print(f"  Stereo   : {stereo_plan.summary}")
-    print(f"  Tone EQ  : {tone_plan.summary}")
-    print(f"  Harmonics: {harmonic_plan.reason}")
+    detail_lines = [
+        f"  Profile  : {profile.source_desc}",
+        (
+            f"  Static   : floor {profile.measured_hiss_rms_db:.1f} dBFS "
+            f"(gate {profile.effective_nf_db:.1f} dBFS, -{preset.noise_reduction_db:.0f} dB {preset.name}) "
+            f"| hum: {hum_label} | declip: {declip_plan.reason}"
+        ),
+        f"  Stereo   : {stereo_plan.summary}",
+        f"  Tone EQ  : {tone_plan.summary}",
+        f"  Harmonics: {harmonic_plan.reason}",
+    ]
 
     # Determine clip window if --preview was requested
     clip_start: Optional[float] = None
@@ -1762,7 +1948,7 @@ def process_file(
             clip_start = preview_start
         clip_dur = min(preview_dur, info.duration - clip_start)
         render_dur = clip_dur
-        print(
+        detail_lines.append(
             f"  Preview  : {format_timestamp(clip_start)} -> "
             f"{format_timestamp(clip_start + clip_dur)} ({clip_dur:.1f}s)"
         )
@@ -1784,15 +1970,21 @@ def process_file(
         if loudness.integrated_lufs > -60.0 and math.isfinite(loudness.integrated_lufs):
             raw_gain = target_lufs - loudness.integrated_lufs
             gain_db = max(-20.0, min(20.0, raw_gain))
-            print(
+            detail_lines.append(
                 f"  Volume   : {loudness.integrated_lufs:.1f} LUFS -> {target_lufs:.1f} LUFS "
                 f"(linear gain {gain_db:+.1f} dB, peak limiter -1.0 dBFS)"
             )
         else:
             gain_db = 0.0
-            print("  Volume   : audio is near-silent; skipping loudness boost")
+            detail_lines.append("  Volume   : audio is near-silent; skipping loudness boost")
     else:
-        print("  Volume   : normalization disabled (--no-normalize)")
+        detail_lines.append("  Volume   : normalization disabled (--no-normalize)")
+
+    if batch_coord is None:
+        for ln in detail_lines:
+            print(ln)
+    else:
+        batch_coord.emit_lines(log_lines + detail_lines)
 
     # Step 3: Full restoration + normalization + MP3 encode (atomic temp file replace)
     af_graph = build_cleaning_filtergraph(
@@ -1842,10 +2034,26 @@ def process_file(
             str(tmp_path),
         ]
 
-        run_ffmpeg_with_progress(cmd, total_dur=render_dur, label="Restoring")
+        prog_cb = (
+            (lambda pct: batch_coord.update_worker(job_idx, input_path.stem, pct))
+            if batch_coord is not None
+            else None
+        )
+        run_ffmpeg_with_progress(cmd, total_dur=render_dur, label="Restoring", progress_cb=prog_cb)
         os.replace(tmp_path, output_path)
         size_mb = output_path.stat().st_size / (1024 * 1024)
-        print(f"  Saved    : {output_path} ({size_mb:.1f} MB, {enc_desc}{' [in-place]' if yolo else ''})")
+        saved_msg = (
+            f"  Saved    : {idx_prefix}{output_path} "
+            f"({size_mb:.1f} MB, {enc_desc}{' [in-place]' if yolo else ''})"
+        )
+        if batch_coord is None:
+            print(saved_msg)
+        else:
+            if batch_coord.use_color:
+                badge = _colorize("✦", (57, 255, 20), bold=True)
+                fresh = _colorize(" FRESH & CLEAN!", (57, 255, 20), bold=True)
+                saved_msg = f"  {badge} {saved_msg.strip()}{fresh}"
+            batch_coord.finish_worker(job_idx, [saved_msg])
     except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -1968,6 +2176,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output MP3 bitrate: auto (256k/320k CBR), 192k, 256k, 320k, or v0 (default: auto).",
     )
     parser.add_argument(
+        "-j",
+        "--jobs",
+        default="auto",
+        metavar="N",
+        help="Parallel files to process at once in batch mode: 'auto' (up to 4 workers) or integer >= 1 (default: auto).",
+    )
+    parser.add_argument(
         "--skip-existing",
         action="store_true",
         help="Skip files whose <name>-clean.mp3 output already exists.",
@@ -1978,6 +2193,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite input file(s) in place instead of writing <name>-clean.mp3 (atomic temp-file replace).",
     )
     return parser
+
+
+def resolve_worker_count(jobs_arg: str, num_tasks: int) -> int:
+    text = jobs_arg.strip().lower()
+    if text == "auto":
+        if num_tasks <= 1:
+            return 1
+        cpus = os.cpu_count() or 4
+        return min(num_tasks, max(1, min(4, cpus // 2)))
+    try:
+        val = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --jobs value '{jobs_arg}' (expected 'auto' or integer >= 1).") from exc
+    if val < 1:
+        raise ValueError("--jobs must be >= 1.")
+    if num_tasks <= 1:
+        return 1
+    return min(num_tasks, val)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2007,8 +2240,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     preset = PRESETS[args.strength]
     declip_mode = "on" if args.declip else ("off" if args.no_declip else "auto")
     multi = len(inputs) > 1 or any(Path(x).expanduser().is_dir() for x in args.inputs)
-    failures = 0
 
+    tasks: List[Tuple[int, Path, Path]] = []
     for idx, in_path in enumerate(inputs, start=1):
         out_path = resolve_output_path(
             input_path=in_path,
@@ -2020,35 +2253,103 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.skip_existing and out_path.exists():
             print(f"[{idx}/{len(inputs)}] Skipping '{in_path.name}' ('{out_path.name}' already exists).")
             continue
+        tasks.append((len(tasks) + 1, in_path, out_path))
+
+    if not tasks:
+        return 0
+
+    try:
+        workers = resolve_worker_count(args.jobs, len(tasks))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    failures = 0
+
+    if workers == 1:
+        for job_idx, in_path, out_path in tasks:
+            try:
+                process_file(
+                    input_path=in_path,
+                    output_path=out_path,
+                    preset=preset,
+                    normalize=not args.no_normalize,
+                    target_lufs=args.target_lufs,
+                    enable_eq=not args.no_eq,
+                    enable_stereo_fix=not args.no_stereo_fix,
+                    restore_harmonics=not args.no_harmonics,
+                    dehum_mode=args.dehum,
+                    declip_mode=declip_mode,
+                    bitrate_opt=args.bitrate,
+                    noise_at=args.noise_at,
+                    noise_dur=args.noise_duration,
+                    preview_start=preview_start,
+                    preview_dur=args.preview_duration,
+                    yolo=args.yolo,
+                    batch_coord=None,
+                    job_idx=job_idx,
+                    total_jobs=len(tasks),
+                )
+            except KeyboardInterrupt:
+                _terminate_active_procs()
+                print("\nInterrupted by user.")
+                return 130
+            except Exception as exc:
+                failures += 1
+                print(f"Error processing '{in_path.name}': {exc}", file=sys.stderr)
+    else:
+        print(f"Running batch restoration on {len(tasks)} tapes across {workers} parallel workers...")
+        coord = BatchProgressCoordinator(total_files=len(tasks), workers=workers)
+
+        def _run_one(item: Tuple[int, Path, Path]) -> bool:
+            j_idx, in_p, out_p = item
+            try:
+                process_file(
+                    input_path=in_p,
+                    output_path=out_p,
+                    preset=preset,
+                    normalize=not args.no_normalize,
+                    target_lufs=args.target_lufs,
+                    enable_eq=not args.no_eq,
+                    enable_stereo_fix=not args.no_stereo_fix,
+                    restore_harmonics=not args.no_harmonics,
+                    dehum_mode=args.dehum,
+                    declip_mode=declip_mode,
+                    bitrate_opt=args.bitrate,
+                    noise_at=args.noise_at,
+                    noise_dur=args.noise_duration,
+                    preview_start=preview_start,
+                    preview_dur=args.preview_duration,
+                    yolo=args.yolo,
+                    batch_coord=coord,
+                    job_idx=j_idx,
+                    total_jobs=len(tasks),
+                )
+                return True
+            except Exception as exc:
+                coord.finish_worker(
+                    j_idx,
+                    [f"Error processing [{j_idx}/{len(tasks)}] '{in_p.name}': {exc}"],
+                    err=True,
+                )
+                return False
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
-            process_file(
-                input_path=in_path,
-                output_path=out_path,
-                preset=preset,
-                normalize=not args.no_normalize,
-                target_lufs=args.target_lufs,
-                enable_eq=not args.no_eq,
-                enable_stereo_fix=not args.no_stereo_fix,
-                restore_harmonics=not args.no_harmonics,
-                dehum_mode=args.dehum,
-                declip_mode=declip_mode,
-                bitrate_opt=args.bitrate,
-                noise_at=args.noise_at,
-                noise_dur=args.noise_duration,
-                preview_start=preview_start,
-                preview_dur=args.preview_duration,
-                yolo=args.yolo,
-            )
+            futs = [executor.submit(_run_one, t) for t in tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                if not fut.result():
+                    failures += 1
         except KeyboardInterrupt:
+            _terminate_active_procs()
+            executor.shutdown(wait=False, cancel_futures=True)
             print("\nInterrupted by user.")
             return 130
-        except Exception as exc:
-            failures += 1
-            print(f"Error processing '{in_path.name}': {exc}", file=sys.stderr)
+        finally:
+            executor.shutdown(wait=True)
 
-    if len(inputs) > 1:
-        ok = len(inputs) - failures
-        print(f"\nDone: {ok}/{len(inputs)} tape(s) cleaned.")
+    if len(tasks) > 1:
+        ok = len(tasks) - failures
+        print(f"\nDone: {ok}/{len(tasks)} tape(s) cleaned.")
     return 1 if failures else 0
 
 
