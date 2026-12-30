@@ -44,6 +44,11 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
   ./clean_tape.py --no-declip my_rave_tape.mp3      # skip automatic clipped-peak repair
   ```
 
+- **Modify in place** (atomically overwrites the original `.mp3` instead of creating `<name>-clean.mp3`):
+  ```bash
+  ./clean_tape.py --yolo my_rave_tape.mp3
+  ```
+
 - **Manually point to a pure-static spot** (e.g. Side A/B tape flip at `45:12`):
   ```bash
   ./clean_tape.py --noise-at 45:12 my_rave_tape.mp3

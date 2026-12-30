@@ -1584,7 +1584,11 @@ def resolve_output_path(
     output_arg: Optional[Path],
     multi_input: bool,
     preview: bool,
+    yolo: bool = False,
 ) -> Path:
+    if yolo:
+        return input_path
+
     suffix_tag = "-preview-clean" if preview else "-clean"
     stem = input_path.stem
     default_name = f"{stem}{suffix_tag}.mp3"
@@ -1683,13 +1687,14 @@ def process_file(
     noise_dur: float,
     preview_start: Optional[float],
     preview_dur: float,
+    yolo: bool = False,
 ) -> None:
     info = probe_audio(input_path)
     if info.duration <= 0.1:
         raise RuntimeError(f"'{input_path.name}' is too short to process ({info.duration:.2f}s).")
 
-    if input_path.resolve() == output_path.resolve():
-        raise RuntimeError("Output file path cannot be identical to input file path.")
+    if not yolo and input_path.resolve() == output_path.resolve():
+        raise RuntimeError("Output file path cannot be identical to input file path (use --yolo to overwrite in place).")
 
     print(f"\n=== Cleaning: {input_path.name} ===")
     print(
@@ -1840,7 +1845,7 @@ def process_file(
         run_ffmpeg_with_progress(cmd, total_dur=render_dur, label="Restoring")
         os.replace(tmp_path, output_path)
         size_mb = output_path.stat().st_size / (1024 * 1024)
-        print(f"  Saved    : {output_path} ({size_mb:.1f} MB, {enc_desc})")
+        print(f"  Saved    : {output_path} ({size_mb:.1f} MB, {enc_desc}{' [in-place]' if yolo else ''})")
     except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -1860,6 +1865,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./clean_tape.py fantazia_1992.mp3\n"
             "  ./clean_tape.py --strength heavy Static_Bootleg_93.mp3\n"
             "  ./clean_tape.py --preview 1:17:20 long_mix.mp3\n"
+            "  ./clean_tape.py --yolo my_rave_tape.mp3\n"
             "  ./clean_tape.py ~/Downloads/rave-tapes/\n"
         ),
     )
@@ -1966,6 +1972,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip files whose <name>-clean.mp3 output already exists.",
     )
+    parser.add_argument(
+        "--yolo",
+        action="store_true",
+        help="Overwrite input file(s) in place instead of writing <name>-clean.mp3 (atomic temp-file replace).",
+    )
     return parser
 
 
@@ -1976,6 +1987,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if not (-30.0 <= args.target_lufs <= -5.0):
         parser.error("--target-lufs must be between -30.0 and -5.0 LUFS.")
+
+    if args.yolo and args.output is not None:
+        parser.error("--yolo cannot be combined with -o/--output.")
+    if args.yolo and args.preview is not None:
+        parser.error("--yolo cannot be combined with --preview (would overwrite the full tape with a short clip).")
+    if args.yolo and args.skip_existing:
+        parser.error("--yolo cannot be combined with --skip-existing.")
 
     preview_start: Optional[float] = None
     if args.preview is not None:
@@ -1997,6 +2015,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_arg=args.output,
             multi_input=multi,
             preview=(preview_start is not None),
+            yolo=args.yolo,
         )
         if args.skip_existing and out_path.exists():
             print(f"[{idx}/{len(inputs)}] Skipping '{in_path.name}' ('{out_path.name}' already exists).")
@@ -2018,6 +2037,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 noise_dur=args.noise_duration,
                 preview_start=preview_start,
                 preview_dur=args.preview_duration,
+                yolo=args.yolo,
             )
         except KeyboardInterrupt:
             print("\nInterrupted by user.")
