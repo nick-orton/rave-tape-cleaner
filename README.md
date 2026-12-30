@@ -36,9 +36,14 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
   ./clean_tape.py --declip my_rave_tape.mp3
   ```
 
-- **Adjust target loudness** (default `-14.0` LUFS, pure linear gain + `-1.0 dBFS` peak limiter so quiet breakdowns never pump):
+- **Change target loudness** (default `-14.0` LUFS, pure linear gain + `-1.0 dBFS` peak limiter so quiet breakdowns never pump):
   ```bash
   ./clean_tape.py --target-lufs -12.5 my_rave_tape.mp3
+  ```
+
+- **Disable adaptive harmonic restoration** (enabled by default when denoising or oxide wear dulls upper harmonics):
+  ```bash
+  ./clean_tape.py --no-harmonics my_rave_tape.mp3
   ```
 
 - **Manually point to a pure-static spot** (e.g. Side A/B tape flip at `45:12`):
@@ -52,7 +57,8 @@ Clean an entire folder of downloaded tapes (automatically skips already-cleaned 
 2. **Auto 50/60 Hz Ground-Loop De-Hum**: Detects UK/EU (50 Hz) or US (60 Hz) mains hum and applies narrow surgical notches only when hum is actually present.
 3. **Synth-Safe Crackle & Pop Repair**: 8th-order autoregressive de-clicking (`adeclick` with `arorder=8`) models multi-harmonic rave synths and drum transients so only genuine static pops, vinyl ticks, and oxide dropouts are repaired.
 4. **Full-Tape Dual-Band Hiss Profiling**: Scans the entire mix using both full-band (`0.25s`) and upper-treble `4.5–15 kHz` (`0.10s`) minimum statistics to measure the true stationary tape-hiss floor (even on nonstop DJ mixes with zero silent gaps) and extracts a contoured 15-band noise profile (`afftdn`) that removes static without cutting or muffling high-pitched rave synths and hi-hats.
-5. **Linear Loudness Normalization**: Measures post-clean EBU R128 integrated loudness (`LUFS`) and applies constant linear gain + lookahead peak limiting (`-14.0 LUFS` default), preserving ID3 tags and embedded flyer artwork.
+5. **Adaptive Noise-Gated Harmonic Restoration**: Automatically scales a parallel harmonic exciter (`6–16.5 kHz` overtones synthesized from gated `2.5–7.8 kHz` fundamentals) in proportion to how deeply `afftdn` had to denoise and how dull the tape transfer is—staying completely silent during quiet gaps and automatically bypassing itself on clean or already treble-bright (Dolby B) rips.
+6. **Linear Loudness Normalization**: Measures post-clean EBU R128 integrated loudness (`LUFS`) and applies constant linear gain + lookahead peak limiting (`-14.0 LUFS` default), preserving ID3 tags and embedded flyer artwork.
 
 ## Requirements
 
